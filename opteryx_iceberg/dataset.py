@@ -528,11 +528,17 @@ class IcebergDataset(Dataset):
         commit_message=None,
         entries=None,
         manifest: bytes | None = None,
+        index_files=None,
     ):
         """INSERT's commit: the files the engine wrote, as `manifest` (the engine's
         native statistics, keyed by Iceberg field-id), appended as one new Iceberg
         snapshot (opteryx_iceberg.writes.append_files). Iceberg records no author
-        or commit message."""
+        or commit message.
+
+        `index_files` is accepted because an engine that has vector indexes
+        (0.10.0 through at least 0.10.8) passes it on every INSERT; it is always
+        None here, as `list_vector_indexes` reports no index to build. Anything
+        else is refused rather than silently dropped."""
         from opteryx_iceberg.writes import append_files
 
         if files is not None or entries is not None or manifest is None:
@@ -540,6 +546,8 @@ class IcebergDataset(Dataset):
                 "opteryx-iceberg add_files takes the engine's `manifest` only - not `files` "
                 "or `entries`."
             )
+        if index_files:
+            raise NotImplementedError("opteryx-iceberg tables carry no vector index files.")
         self._table = append_files(self._table, self._io, manifest)
 
 

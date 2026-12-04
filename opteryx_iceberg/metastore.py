@@ -367,6 +367,14 @@ class IcebergMetastore(Metastore):
         equivalent, so there is nothing an Iceberg catalog could report."""
         return []
 
+    def list_vector_indexes(self, identifier: str) -> list[dict]:
+        """Always empty - a vector index is an opteryx concept with no Iceberg
+        equivalent. An engine that has vector indexes (0.10.0 through at least
+        0.10.8) asks every catalog for a table's indexes on each INSERT
+        (`OpteryxConnector._sync_index_files`), so this has to answer for as
+        long as the opteryx-core floor admits one."""
+        return []
+
     # ------------------------------------------------------------------
     # Tags.
     #
