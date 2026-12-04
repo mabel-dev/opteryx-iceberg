@@ -476,10 +476,6 @@ class IcebergMetastore(Metastore):
             "then INSERT INTO ... SELECT."
         )
 
-    def list_vector_indexes(self, identifier: str) -> list:
-        # Iceberg has no vector indexes; the engine asks before every INSERT.
-        return []
-
     def drop_dataset(self, identifier: str, author: str | None = None) -> None:
         raise NotImplementedError(
             "opteryx-iceberg (Tier 1) is read-only - writing is Tier 2 scope."

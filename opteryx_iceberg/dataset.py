@@ -528,7 +528,6 @@ class IcebergDataset(Dataset):
         commit_message=None,
         entries=None,
         manifest: bytes | None = None,
-        index_files=None,
     ):
         """INSERT's commit: the files the engine wrote, as `manifest` (the engine's
         native statistics, keyed by Iceberg field-id), appended as one new Iceberg
@@ -541,8 +540,6 @@ class IcebergDataset(Dataset):
                 "opteryx-iceberg add_files takes the engine's `manifest` only - not `files` "
                 "or `entries`."
             )
-        if index_files:
-            raise NotImplementedError("Iceberg tables have no vector indexes to commit.")
         self._table = append_files(self._table, self._io, manifest)
 
 
