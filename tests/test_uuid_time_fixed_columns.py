@@ -77,26 +77,27 @@ def test_parquet_uuid_reads_compares_orders_and_aggregates(parquet_table):
 
 
 TIMES = [datetime.time(0, 0, 1), datetime.time(12, 30, 45, 123456), datetime.time(23, 59, 59, 999999)]
-# Parquet is canon: the engine reads a TIME column as INT64 microseconds since midnight, and Avro and ORC
-# fold into that - so the same `time` value is the same integer whatever the data file's format.
+# The engine reads an Iceberg `time` column as TIME (microseconds since midnight underneath), and
+# Avro and ORC fold into that - so the same `time` value is the same TIME whatever the data file's
+# format. MICROS is the stored integer, used to write the ORC file.
 MICROS = [((t.hour * 60 + t.minute) * 60 + t.second) * 1_000_000 + t.microsecond for t in TIMES]
 TIME_SCHEMA = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "t", TimeType(), required=False))
 
 
 def _time_expected():
-    return _sort([(i + 1, MICROS[i]) for i in range(3)])
+    return _sort([(i + 1, TIMES[i]) for i in range(3)])
 
 
-def test_parquet_time_is_int64_microseconds(tmp_path):
+def test_parquet_time_reads_as_time(tmp_path):
     env = Env(tmp_path, schema=TIME_SCHEMA)
     env.catalog.load_table("ns.t").append(
         pa.table({"id": pa.array([1, 2, 3], pa.int64()), "t": pa.array(TIMES, pa.time64("us"))})
     )
     assert env.rows(f"SELECT id, t FROM {env.name}") == _time_expected()
-    assert env.rows(f"SELECT MAX(t), MIN(t) FROM {env.name}") == [(MICROS[2], MICROS[0])]
+    assert env.rows(f"SELECT MAX(t), MIN(t) FROM {env.name}") == [(TIMES[2], TIMES[0])]
 
 
-def test_avro_time_is_the_same_integer(tmp_path):
+def test_avro_time_is_the_same_time(tmp_path):
     env = Env(tmp_path, schema=TIME_SCHEMA)
     path = tmp_path / "data" / "a.avro"
     fields = [avro_field("id", 1, "long"), avro_field("t", 2, {"type": "long", "logicalType": "time-micros"})]
@@ -105,7 +106,7 @@ def test_avro_time_is_the_same_integer(tmp_path):
     assert env.rows(f"SELECT id, t FROM {env.name}") == _time_expected()
 
 
-def test_orc_time_is_the_same_integer(tmp_path):
+def test_orc_time_is_the_same_time(tmp_path):
     env = Env(tmp_path, schema=TIME_SCHEMA)
     path = tmp_path / "data" / "a.orc"
     table = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "t": pa.array(MICROS, pa.int64())})
