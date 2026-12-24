@@ -1,4 +1,5 @@
-"""Tier 2: CREATE SCHEMA, CREATE TABLE and INSERT into an Iceberg table.
+"""Tier 2: CREATE SCHEMA, CREATE TABLE [AS SELECT], INSERT, CREATE OR REPLACE
+TABLE ... AS SELECT and TRUNCATE on an Iceberg table.
 
 Every file is written by rugo: data files by its Parquet writer (through
 opteryx_catalog's `open_data_file_writer_at`, with the Iceberg field-ids in
@@ -12,6 +13,15 @@ that manifest plus every manifest of the parent snapshot, carried over as it
 was. The commit asserts the branch still points at the parent, so a lost race
 is a refused commit (`SnapshotRaceError`), never a silent overwrite.
 
+A replace is ONE snapshot: the statement's files as ADDED entries, and every
+file the parent held as DELETED entries, which is where other engines look for
+what a snapshot removed. A TRUNCATE is the same with nothing added. No data file
+is deleted from storage, so earlier snapshots still read.
+
+A CREATE TABLE ... AS SELECT is a staged create: the catalog says where the
+table will be, the files are written there, and the one commit that creates the
+table also adds its first snapshot.
+
 Scope: format-version 2, unpartitioned, unsorted tables with default
 properties - what CREATE TABLE here creates. Anything else is refused by name.
 """
@@ -20,12 +30,18 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import struct
 import time
 import uuid
 from typing import Any
 
 from draken.draken_native import DrakenType
+
+from opteryx_iceberg.access import http_status
+from opteryx_iceberg.access import is_final
+
+logger = logging.getLogger(__name__)
 
 FORMAT_VERSION = 2
 
@@ -392,7 +408,7 @@ def open_data_file_writer(
     field_id_by_name = {field.name: field.field_id for field in table.schema().fields}
     options = dict(WRITE_PARQUET_OPTIONS if write_options is None else write_options)
     options[PARQUET_FIELD_IDS_OPTION] = field_id_by_name
-    return open_data_file_writer_at(
+    writer = open_data_file_writer_at(
         IcebergFileIO(io.properties, io.policy),
         _location(table),
         field_id_by_name,
@@ -401,184 +417,502 @@ def open_data_file_writer(
         write_options=options,
         statistics=statistics,
     )
+    return _TypeCheckedWriter(writer, table)
+
+
+class _TypeCheckedWriter:
+    """A data file writer that refuses a row group whose column types are not the
+    table's. CREATE OR REPLACE ... AS SELECT keeps the table's schema and the
+    engine compares column NAMES only, so without this a changed type commits a
+    file the table's schema does not describe, which no reader can read."""
+
+    def __init__(self, writer, table):
+        self._writer = writer
+        self._name = ".".join(table.name())
+        self._types = _column_types(table)
+
+    def __getattr__(self, attribute):
+        return getattr(self._writer, attribute)
+
+    def write_row_group(self, morsel) -> None:
+        for name, wanted in self._types.items():
+            column = morsel._cxx_column(name)
+            if not _same_type(column, wanted):
+                raise ValueError(
+                    f"Iceberg table {self._name}: column {name!r} is {wanted}, but the rows to "
+                    f"write have {column.type_name}. CAST it to the table's type, or DROP the "
+                    "table and create it again to change the type."
+                )
+        self._writer.write_row_group(morsel)
+
+
+def _same_type(column, wanted) -> bool:
+    from opteryx.types.logical_type import parse_column_type
+
+    if column.type != wanted.physical:
+        return False
+    if wanted.physical not in (DrakenType.DECIMAL, DrakenType.TIMESTAMP64):
+        return True
+    # The physical type does not say a decimal's scale or a timestamp's unit.
+    return parse_column_type(column.type_name).logical == wanted.logical
 
 
 # ── the append commit ─────────────────────────────────────────────────────────
 
 
-def _physical_by_field_id(table) -> dict:
-    from opteryx_iceberg.dataset import _display_type
-
+def _column_types(table) -> dict:
+    """The table's columns as the engine types them, by name."""
     from opteryx.types.logical_type import parse_column_type
 
+    from opteryx_iceberg.dataset import _display_type
+
     return {
-        field.field_id: parse_column_type(_display_type(field.field_type)).physical
+        field.name: parse_column_type(_display_type(field.field_type))
         for field in table.schema().fields
     }
 
 
-def _parent_manifest_files(table, parent, io) -> dict:
-    """The parent snapshot's manifest-list rows, column by column, to carry over."""
+def _physical_by_field_id(table) -> dict:
+    types = _column_types(table)
+    return {field.field_id: types[field.name].physical for field in table.schema().fields}
+
+
+def _parent_manifest_files(table, parent, io) -> list[dict]:
+    """The parent snapshot's manifest-list rows that still hold a live file. A
+    manifest of DELETED entries only describes the snapshot that wrote it, so it
+    is not carried into the next one."""
     from rugo.avro import read_avro
 
     from opteryx_iceberg.fileio import _ObjectReader
 
-    columns = {name: [] for name in MANIFEST_FILE_COLUMNS}
     if parent is None:
-        return columns
+        return []
+    rows = []
     data = _ObjectReader(io.properties, io.policy).read(parent.manifest_list)
     with read_avro(data, columns=MANIFEST_FILE_COLUMNS, reader_schema=MANIFEST_FILE_SCHEMA, max_threads=1) as reader:
         for morsel in reader:
-            for name in MANIFEST_FILE_COLUMNS:
-                columns[name].extend(morsel.column(name).to_pylist())
-    return columns
+            columns = [morsel.column(name).to_pylist() for name in MANIFEST_FILE_COLUMNS]
+            rows.extend(dict(zip(MANIFEST_FILE_COLUMNS, row)) for row in zip(*columns))
+    return [row for row in rows if row["added_files_count"] or row["existing_files_count"]]
 
 
-def _summary(parent, files: int, records: int, size: int):
+_DATA_FILE_FIELDS = [
+    field["name"]
+    for field in next(f for f in MANIFEST_ENTRY_SCHEMA["fields"] if f["name"] == "data_file")["type"]["fields"]
+]
+
+
+def _live_entries(table, manifests: list[dict], io) -> list[tuple]:
+    """(sequence number, file sequence number, data_file) of every live data file
+    in `manifests`, for a commit that removes them all."""
+    from rugo.avro import read_avro
+
+    from opteryx_iceberg.fileio import _ObjectReader
+    from opteryx_iceberg.manifests import _reader_schema
+
+    name = ".".join(table.name())
+    if any(manifest["content"] != 0 for manifest in manifests):
+        raise NotImplementedError(
+            f"opteryx-iceberg cannot replace the contents of {name}: it has merge-on-read delete files."
+        )
+    if any(manifest["partition_spec_id"] != table.spec().spec_id for manifest in manifests):
+        raise NotImplementedError(
+            f"opteryx-iceberg cannot replace the contents of {name}: it holds files written "
+            "under an earlier partition spec."
+        )
+    reader = _ObjectReader(io.properties, io.policy)
+    columns = ["status", "sequence_number", "file_sequence_number", "data_file"]
+    live = []
+    for manifest in manifests:
+        data = reader.read(manifest["manifest_path"])
+        schema = _reader_schema(data)
+        if not any(field["name"] == "file_sequence_number" for field in schema["fields"]):
+            # a v1 manifest, in a table since upgraded to v2
+            schema["fields"].append(_optional("file_sequence_number", "long", 4))
+        with read_avro(data, columns=columns, reader_schema=schema, max_threads=1) as entries:
+            for morsel in entries:
+                values = [morsel.column(column).to_pylist() for column in columns]
+                for status, sequence, file_sequence, text in zip(*values):
+                    if status == _DELETED:
+                        continue
+                    # Null means inherited from the manifest, for an ADDED entry.
+                    if status == _ADDED or manifest["sequence_number"] == 0:
+                        inherited = manifest["sequence_number"]
+                        sequence = inherited if sequence is None else sequence
+                        file_sequence = inherited if file_sequence is None else file_sequence
+                    data_file = json.loads(text)
+                    live.append(
+                        (sequence, file_sequence, {key: data_file.get(key) for key in _DATA_FILE_FIELDS})
+                    )
+    return live
+
+
+_ADDED = 1
+_DELETED = 2
+
+
+def _summary(parent, added: list[dict], removed: list[dict], replaces: bool):
+    """`added` / `removed` are the data_file records the snapshot adds / removes."""
     from pyiceberg.table.snapshots import Operation
     from pyiceberg.table.snapshots import Summary
 
-    counters = {"added-data-files": files, "added-records": records, "added-files-size": size}
+    def tally(data_files):
+        return (
+            len(data_files),
+            sum(data_file["record_count"] for data_file in data_files),
+            sum(data_file["file_size_in_bytes"] for data_file in data_files),
+        )
+
+    files, records, size = tally(added)
+    counters = {}
+    if added or not removed:
+        counters |= {"added-data-files": files, "added-records": records, "added-files-size": size}
+    if removed:
+        gone_files, gone_records, gone_size = tally(removed)
+        counters |= {
+            "deleted-data-files": gone_files,
+            "deleted-records": gone_records,
+            "removed-files-size": gone_size,
+        }
     previous = parent.summary if parent is not None else None
-    for total, added in (
+    for total, count in (
         ("total-data-files", files),
         ("total-records", records),
         ("total-files-size", size),
     ):
-        if parent is None:
-            counters[total] = added
+        if parent is None or replaces:
+            counters[total] = count
         elif previous is not None and total in previous.additional_properties:
-            counters[total] = int(previous.additional_properties[total]) + added
-    return Summary(Operation.APPEND, **{key: str(value) for key, value in counters.items()})
+            counters[total] = int(previous.additional_properties[total]) + count
+    operation = Operation.APPEND
+    if removed:
+        operation = Operation.OVERWRITE if added else Operation.DELETE
+    return Summary(operation, **{key: str(value) for key, value in counters.items()})
+
+
+def _manifest_rows(table, manifest: bytes, statement: str) -> list[dict]:
+    """The engine's manifest as rows, every file checked to be under the table."""
+    from opteryx_catalog.catalog.manifest import read_manifest_rows
+
+    rows = read_manifest_rows(manifest)
+    location = _location(table)
+    for row in rows:
+        if not row["file_path"].startswith(f"{location}/data/"):
+            raise ValueError(
+                f"Iceberg {statement}: refusing to register {row['file_path']!r} - it is not "
+                f"under {location}/data/."
+            )
+    return rows
+
+
+class _StagedSnapshot:
+    """One snapshot's metadata files, written to storage but not yet committed."""
+
+    def __init__(self, table, io):
+        self._table = table
+        self._writer = _object_writer(io)
+        self._location = _location(table)
+        self._token = uuid.uuid4()
+        self.snapshot_id = new_snapshot_id()
+        self.sequence_number = table.metadata.last_sequence_number + 1
+        self.written: list[str] = []
+        self.snapshot = None
+
+    def _write(self, path: str, data: bytes) -> None:
+        stream = self._writer.open(path)
+        stream.write(data)
+        stream.close()
+        self.written.append(path)
+
+    def _write_manifest(self, status: int, entries: list[tuple]) -> dict:
+        """Write one data manifest of `entries` (as `_live_entries` returns them),
+        all with `status`; returns its manifest-list row."""
+        table = self._table
+        path = f"{self._location}/metadata/{self._token}-m{len(self.written)}.avro"
+        data = write_avro_file(
+            MANIFEST_ENTRY_SCHEMA,
+            {
+                "schema": table_schema_json(table),
+                "schema-id": str(table.schema().schema_id),
+                "partition-spec": partition_spec_json(table),
+                "partition-spec-id": str(table.spec().spec_id),
+                "format-version": str(FORMAT_VERSION),
+                "content": "data",
+            },
+            {
+                "status": (DrakenType.INT32, [status] * len(entries)),
+                "snapshot_id": (DrakenType.INT64, [self.snapshot_id] * len(entries)),
+                "sequence_number": (DrakenType.INT64, [entry[0] for entry in entries]),
+                "file_sequence_number": (DrakenType.INT64, [entry[1] for entry in entries]),
+                "data_file": (None, [json.dumps(entry[2]) for entry in entries]),
+            },
+        )
+        self._write(path, data)
+        files, rows = len(entries), sum(entry[2]["record_count"] for entry in entries)
+        added = status == _ADDED
+        return {
+            "manifest_path": path,
+            "manifest_length": len(data),
+            "partition_spec_id": table.spec().spec_id,
+            "content": 0,
+            "sequence_number": self.sequence_number,
+            "min_sequence_number": self.sequence_number,
+            "added_snapshot_id": self.snapshot_id,
+            "added_files_count": files if added else 0,
+            "existing_files_count": 0,
+            "deleted_files_count": 0 if added else files,
+            "added_rows_count": rows if added else 0,
+            "existing_rows_count": 0,
+            "deleted_rows_count": 0 if added else rows,
+            "partitions": "[]",
+            "key_metadata": None,
+        }
+
+    def write(self, parent, added: list[dict], removed: list[tuple], carried: list[dict], replaces: bool):
+        from pyiceberg.table.snapshots import Snapshot
+
+        manifests = []
+        if added or not removed:
+            manifests.append(self._write_manifest(_ADDED, [(None, None, row) for row in added]))
+        if removed:
+            manifests.append(self._write_manifest(_DELETED, removed))
+        manifests.extend(carried)
+        list_path = f"{self._location}/metadata/snap-{self.snapshot_id}-1-{self._token}.avro"
+        parent_id = None if parent is None else parent.snapshot_id
+        self._write(
+            list_path,
+            write_avro_file(
+                MANIFEST_FILE_SCHEMA,
+                {
+                    "snapshot-id": str(self.snapshot_id),
+                    "parent-snapshot-id": "null" if parent_id is None else str(parent_id),
+                    "sequence-number": str(self.sequence_number),
+                    "format-version": str(FORMAT_VERSION),
+                },
+                {
+                    name: (_MANIFEST_FILE_TYPES[name], [row[name] for row in manifests])
+                    for name in MANIFEST_FILE_COLUMNS
+                },
+            ),
+        )
+        self.snapshot = Snapshot(
+            snapshot_id=self.snapshot_id,
+            parent_snapshot_id=parent_id,
+            sequence_number=self.sequence_number,
+            timestamp_ms=now_ms(),
+            manifest_list=list_path,
+            summary=_summary(parent, added, [entry[2] for entry in removed], replaces),
+            schema_id=self._table.schema().schema_id,
+        )
+
+    def updates(self) -> tuple:
+        from pyiceberg.table.refs import SnapshotRefType
+        from pyiceberg.table.update import AddSnapshotUpdate
+        from pyiceberg.table.update import SetSnapshotRefUpdate
+
+        return (
+            AddSnapshotUpdate(snapshot=self.snapshot),
+            SetSnapshotRefUpdate(
+                ref_name="main", type=SnapshotRefType.BRANCH, snapshot_id=self.snapshot_id
+            ),
+        )
+
+    def discard(self) -> None:
+        """Remove what was written. Never raises: the caller is already raising
+        the reason, and an identity that may create but not delete is common."""
+        for path in self.written:
+            try:
+                self._writer.delete(path)
+            except Exception:  # see above
+                logger.warning("Could not remove uncommitted Iceberg file %s", path, exc_info=True)
+
+
+def refuse_materialized_view(produced_by: str | None) -> None:
+    """Refuse a commit that would fill a materialized view, BEFORE it is made. The
+    engine registers a view only after its rows are committed, so refusing the
+    registration instead would leave a plain table under the view's name."""
+    if produced_by is not None and produced_by.startswith("view:"):
+        raise NotImplementedError(
+            "opteryx-iceberg does not support materialized views: an Iceberg catalog has no "
+            "triggers to refresh one."
+        )
+
+
+def _object_writer(io):
+    from opteryx_iceberg.fileio import _ObjectWriter
+
+    return _ObjectWriter(io.properties, io.policy)
+
+
+def _publish(table, staged: _StagedSnapshot, data_files: list[str], commit):
+    """Run `commit`, the one catalog call that makes `staged` visible; returns the
+    table as the catalog then holds it.
+
+    A refusal (`access.is_final`) removes the staged metadata and is raised. Any
+    other failure (a 5xx, a dropped connection) does not say whether the commit landed, so the
+    table is asked: if it holds the snapshot, the commit succeeded. Otherwise the
+    error is raised and NOTHING is deleted - the engine removes a failed
+    statement's data files, and a table whose commit did land would be left
+    naming files that are gone. Orphaned files are the cheaper mistake.
+    """
+    from opteryx_iceberg.fileio import keep_files
+
+    try:
+        commit()
+    except BaseException as exc:
+        if is_final(exc):
+            staged.discard()
+            raise
+        keep_files(data_files)
+        try:
+            current = table.catalog.load_table(table.name())
+        except Exception:  # noqa: BLE001 - the commit's own error is the one to report
+            current = None
+        if current is None or current.metadata.snapshot_by_id(staged.snapshot_id) is None:
+            raise
+        return current
+    try:
+        return table.catalog.load_table(table.name())
+    except Exception:  # the commit landed: raising would have its files deleted
+        logger.warning("Could not re-read Iceberg table %s after its commit", table.name(), exc_info=True)
+        return table
+
+
+def _commit_snapshot(table, io, rows: list[dict], statement: str, replaces: bool):
+    """One snapshot on `main`: `rows` added to the parent's files, or in place of
+    them when `replaces`."""
+    from opteryx_catalog.exceptions import SnapshotRaceError
+    from pyiceberg.exceptions import CommitFailedException
+    from pyiceberg.table.update import AssertRefSnapshotId
+
+    parent = table.metadata.current_snapshot()
+    carried = _parent_manifest_files(table, parent, io)
+    removed = []
+    if replaces:
+        removed, carried = _live_entries(table, carried, io), []
+        if not rows and not removed:
+            return table  # already empty
+    physical = _physical_by_field_id(table)
+    staged = _StagedSnapshot(table, io)
+    try:
+        staged.write(parent, [data_file_json(row, physical) for row in rows], removed, carried, replaces)
+    except BaseException:
+        staged.discard()
+        raise
+    expected = AssertRefSnapshotId(ref="main", snapshot_id=None if parent is None else parent.snapshot_id)
+    try:
+        return _publish(
+            table,
+            staged,
+            [row["file_path"] for row in rows],
+            lambda: table.catalog.commit_table(table, (expected,), staged.updates()),
+        )
+    except CommitFailedException as exc:
+        # A 409 is a lost race only if the branch moved. Otherwise the service
+        # refused for a reason of its own, which its message gives.
+        if http_status(exc) is not None and not _branch_moved(table, parent):
+            raise
+        raise SnapshotRaceError(
+            f"Iceberg table {'.'.join(table.name())} moved on during this {statement}: {exc}"
+        ) from exc
+
+
+def _branch_moved(table, parent) -> bool:
+    """Whether `main` is no longer at `parent`; True when that cannot be read."""
+    try:
+        current = table.catalog.load_table(table.name()).metadata.current_snapshot()
+    except Exception:  # noqa: BLE001 - see docstring
+        return True
+    return (current and current.snapshot_id) != (parent and parent.snapshot_id)
+
+
+def table_is_there(catalog, identifier: tuple) -> bool:
+    """Whether the catalog holds `identifier`; True when that cannot be read. Asked
+    after a refusal that may mean "exists" / "missing", to tell it from one that
+    does not."""
+    from pyiceberg.exceptions import NoSuchTableError
+
+    try:
+        catalog.load_table(identifier)
+    except NoSuchTableError:
+        return False
+    except Exception:  # noqa: BLE001 - see docstring
+        return True
+    return True
 
 
 def append_files(table, io, manifest: bytes):
     """Commit the engine's written files as one fast-append snapshot; returns
     the table as the catalog holds it after the commit. `io` is the dataset's
     FileIO: its properties and its location policy govern every write."""
-    from opteryx_catalog.catalog.manifest import read_manifest_rows
-    from opteryx_catalog.exceptions import SnapshotRaceError
-    from pyiceberg.exceptions import CommitFailedException
-    from pyiceberg.table.refs import SnapshotRefType
-    from pyiceberg.table.snapshots import Snapshot
-    from pyiceberg.table.update import AddSnapshotUpdate
-    from pyiceberg.table.update import AssertRefSnapshotId
-    from pyiceberg.table.update import SetSnapshotRefUpdate
-
-    from opteryx_iceberg.fileio import _ObjectWriter
-
     refuse_unwritable(table)
-    rows = read_manifest_rows(manifest)
-    location = _location(table)
-    for row in rows:
-        if not row["file_path"].startswith(f"{location}/data/"):
-            raise ValueError(
-                f"Iceberg INSERT: refusing to register {row['file_path']!r} - it is not under "
-                f"{location}/data/."
-            )
+    rows = _manifest_rows(table, manifest, "INSERT")
+    return _commit_snapshot(table, io, rows, "INSERT", replaces=False)
 
-    metadata = table.metadata
-    parent = metadata.current_snapshot()
-    snapshot_id = new_snapshot_id()
-    sequence_number = metadata.last_sequence_number + 1
+
+def replace_files(table, io, manifest: bytes):
+    """Commit the engine's written files as the table's whole contents, in one
+    snapshot; returns the table after the commit."""
+    refuse_unwritable(table)
+    rows = _manifest_rows(table, manifest, "CREATE OR REPLACE TABLE")
+    return _commit_snapshot(table, io, rows, "CREATE OR REPLACE TABLE", replaces=True)
+
+
+def truncate_table(table, io):
+    """Commit a snapshot with no files; returns the table after the commit. A
+    table that is already empty is left as it is."""
+    refuse_unwritable(table)
+    return _commit_snapshot(table, io, [], "TRUNCATE", replaces=True)
+
+
+# ── CREATE TABLE ... AS SELECT ────────────────────────────────────────────────
+
+
+def stage_create(catalog, identifier: tuple, schema: Any, location: str | None = None):
+    """The transaction that will create `identifier`. Nothing exists until it
+    commits; the catalog has only said where the table will be."""
+    transaction = catalog.create_table_transaction(
+        identifier,
+        schema=iceberg_schema(schema),
+        location=location,
+        properties={"format-version": str(FORMAT_VERSION)},
+    )
+    table = transaction._table
+    refuse_unwritable(table)
+    if location is not None and _location(table) != location.rstrip("/"):
+        raise ValueError(
+            f"Iceberg CREATE TABLE AS: the catalog put {'.'.join(identifier)} at "
+            f"{_location(table)!r}, but its files were written under {location!r}."
+        )
+    return transaction
+
+
+def create_with_files(transaction, io, manifest: bytes):
+    """Commit a staged create with the engine's written files as the table's
+    first snapshot, in one catalog commit; returns the created table."""
+    from opteryx_catalog.exceptions import DatasetAlreadyExists
+    from pyiceberg.exceptions import CommitFailedException
+    from pyiceberg.exceptions import TableAlreadyExistsError
+
+    table = transaction._table
+    rows = _manifest_rows(table, manifest, "CREATE TABLE AS")
     physical = _physical_by_field_id(table)
-    writer = _ObjectWriter(io.properties, io.policy)
-    token = uuid.uuid4()
-
-    manifest_path = f"{location}/metadata/{token}-m0.avro"
-    manifest_bytes = write_avro_file(
-        MANIFEST_ENTRY_SCHEMA,
-        {
-            "schema": table_schema_json(table),
-            "schema-id": str(table.schema().schema_id),
-            "partition-spec": partition_spec_json(table),
-            "partition-spec-id": str(table.spec().spec_id),
-            "format-version": str(FORMAT_VERSION),
-            "content": "data",
-        },
-        {
-            "status": (DrakenType.INT32, [1] * len(rows)),
-            "snapshot_id": (DrakenType.INT64, [snapshot_id] * len(rows)),
-            "sequence_number": (DrakenType.INT64, [None] * len(rows)),
-            "file_sequence_number": (DrakenType.INT64, [None] * len(rows)),
-            "data_file": (None, [json.dumps(data_file_json(row, physical)) for row in rows]),
-        },
-    )
-
-    carried = _parent_manifest_files(table, parent, io)
-    added = {
-        "manifest_path": manifest_path,
-        "manifest_length": len(manifest_bytes),
-        "partition_spec_id": table.spec().spec_id,
-        "content": 0,
-        "sequence_number": sequence_number,
-        "min_sequence_number": sequence_number,
-        "added_snapshot_id": snapshot_id,
-        "added_files_count": len(rows),
-        "existing_files_count": 0,
-        "deleted_files_count": 0,
-        "added_rows_count": sum(row["record_count"] for row in rows),
-        "existing_rows_count": 0,
-        "deleted_rows_count": 0,
-        "partitions": "[]",
-        "key_metadata": None,
-    }
-    list_columns = {name: [added[name], *carried[name]] for name in MANIFEST_FILE_COLUMNS}
-    list_path = f"{location}/metadata/snap-{snapshot_id}-1-{token}.avro"
-    list_bytes = write_avro_file(
-        MANIFEST_FILE_SCHEMA,
-        {
-            "snapshot-id": str(snapshot_id),
-            "parent-snapshot-id": "null" if parent is None else str(parent.snapshot_id),
-            "sequence-number": str(sequence_number),
-            "format-version": str(FORMAT_VERSION),
-        },
-        {
-            name: (_MANIFEST_FILE_TYPES[name], values)
-            for name, values in list_columns.items()
-        },
-    )
-
-    written = []
+    staged = _StagedSnapshot(table, io)
     try:
-        for path, data in ((manifest_path, manifest_bytes), (list_path, list_bytes)):
-            stream = writer.open(path)
-            stream.write(data)
-            stream.close()
-            written.append(path)
-        snapshot = Snapshot(
-            snapshot_id=snapshot_id,
-            parent_snapshot_id=None if parent is None else parent.snapshot_id,
-            sequence_number=sequence_number,
-            timestamp_ms=now_ms(),
-            manifest_list=list_path,
-            summary=_summary(
-                parent,
-                len(rows),
-                added["added_rows_count"],
-                sum(row["file_size_in_bytes"] for row in rows),
-            ),
-            schema_id=table.schema().schema_id,
-        )
-        table.catalog.commit_table(
-            table,
-            (AssertRefSnapshotId(ref="main", snapshot_id=None if parent is None else parent.snapshot_id),),
-            (
-                AddSnapshotUpdate(snapshot=snapshot),
-                SetSnapshotRefUpdate(ref_name="main", type=SnapshotRefType.BRANCH, snapshot_id=snapshot_id),
-            ),
-        )
-    except CommitFailedException as exc:
-        for path in written:
-            writer.delete(path)
-        raise SnapshotRaceError(
-            f"Iceberg table {'.'.join(table.name())} moved on during this INSERT: {exc}"
-        ) from exc
+        if rows:
+            staged.write(None, [data_file_json(row, physical) for row in rows], [], [], False)
+            transaction._apply(staged.updates())
     except BaseException:
-        for path in written:
-            writer.delete(path)
+        staged.discard()
         raise
-    return table.catalog.load_table(table.name())
+    try:
+        return _publish(
+            table, staged, [row["file_path"] for row in rows], transaction.commit_transaction
+        )
+    except (CommitFailedException, TableAlreadyExistsError) as exc:
+        if http_status(exc) is not None and not table_is_there(table.catalog, table.name()):
+            raise
+        raise DatasetAlreadyExists(f"Dataset already exists: {'.'.join(table.name())}") from exc
 
 
 # Manifest-list column -> DrakenType of its plain column; None = JSON text

@@ -51,7 +51,7 @@ def setup(tmp_path_factory):
     root = tmp_path_factory.mktemp("iceberg-writes")
     (root / "warehouse").mkdir()
     properties = {"uri": f"sqlite:///{root / 'catalog.db'}", "warehouse": f"file://{root / 'warehouse'}"}
-    register_workspace(WORKSPACE, OpteryxConnector, catalog=UnrestrictedIcebergMetastore, catalog_type="sql", **properties)
+    register_workspace(WORKSPACE, OpteryxConnector, catalog=UnrestrictedIcebergMetastore, catalog_type="sql", access="read_write", **properties)
     session = opteryx.session(user="tests")
     run(session, f"CREATE SCHEMA {WORKSPACE}.ns")
     run(session, f"CREATE TABLE {WORKSPACE}.ns.t (id BIGINT, name VARCHAR, ts TIMESTAMP, d DATE, x DOUBLE)")
@@ -123,12 +123,6 @@ def test_pyiceberg_reads_the_rows(setup):
     assert data.column("id").to_pylist() == [1, 2, 3]
     assert data.column("name").to_pylist() == ["a", "b", None]
     assert data.column("x").to_pylist() == [1.5, -2.5, None]
-
-
-def test_ctas_refused(setup):
-    session, _ = setup
-    with pytest.raises(Exception, match="CREATE TABLE ... AS SELECT"):
-        run(session, f"CREATE TABLE {WORKSPACE}.ns.c AS SELECT 1 AS a")
 
 
 def test_unmapped_type_refused(setup):

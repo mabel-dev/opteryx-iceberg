@@ -58,6 +58,7 @@ from pyiceberg.io import InputFile as PyIcebergInputFile
 from pyiceberg.io import InputStream
 from pyiceberg.io import OutputFile as PyIcebergOutputFile
 
+from opteryx_iceberg.access import storage_refusals_explained
 from opteryx_iceberg.dataset import _reader_path
 
 # pyiceberg's `py-io-impl` values: OpteryxFileIO for an operator's catalog,
@@ -277,6 +278,26 @@ class _LocalOutputStream:
         os.unlink(self._temp)
 
 
+class _ExplainedStream:
+    """A write stream whose denial by storage is raised as `WriteRefused`; an
+    upload can be refused when it opens, part-way, or as it closes."""
+
+    def __init__(self, stream, location: str):
+        self._stream = stream
+        self._location = location
+
+    def write(self, data) -> int:
+        with storage_refusals_explained(self._location):
+            return self._stream.write(data)
+
+    def close(self) -> None:
+        with storage_refusals_explained(self._location):
+            self._stream.close()
+
+    def abort(self) -> None:
+        self._stream.abort()
+
+
 _catalog_ios: dict = {}
 _catalog_ios_lock = threading.Lock()
 
@@ -343,9 +364,12 @@ class _ObjectWriter:
     def open(self, location: str):
         """A stream with write / close / abort; nothing is visible until close."""
         protocol, path = self._target(location)
-        if protocol == "file":
-            return _LocalOutputStream(path)
-        return _catalog_io(protocol).new_output(path).create()
+        with storage_refusals_explained(location):
+            if protocol == "file":
+                stream = _LocalOutputStream(path)
+            else:
+                stream = _catalog_io(protocol).new_output(path).create()
+        return _ExplainedStream(stream, location)
 
     def exists(self, location: str) -> bool:
         protocol, path = self._target(location)
@@ -480,6 +504,18 @@ class IcebergInputFile(BaseInputFile):
         return BytesIO(self._reader.read(self.location))
 
 
+# Data files a commit of unknown outcome may have published: never deleted.
+_kept_files: set = set()
+
+
+def keep_files(locations) -> None:
+    """Refuse every later delete of `locations` in this process. A failed
+    statement's data files are deleted by the engine (`metastore.io.delete`),
+    which must not happen when its commit may have landed - see
+    `opteryx_iceberg.writes._publish`."""
+    _kept_files.update(locations)
+
+
 class IcebergFileIO(FileIO):
     """opteryx_catalog's FileIO surface over the same whole-object reads, of the
     locations `policy` admits (`AnyLocation` / `TenantLocations`)."""
@@ -495,6 +531,10 @@ class IcebergFileIO(FileIO):
         return IcebergOutputFile(location, self._writer)
 
     def delete(self, location: str) -> None:
+        if location in _kept_files:
+            raise PermissionError(
+                f"opteryx-iceberg keeps {location!r}: the commit that names it may have landed."
+            )
         self._writer.delete(location)
 
 

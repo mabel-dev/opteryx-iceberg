@@ -1,8 +1,9 @@
 """IcebergMetastore: wraps pyiceberg's own catalog loader (REST/SQL/Hive/Glue,
 whichever `catalog_type`/`uri` selects) as an opteryx_catalog Metastore.
 
-Tier 1 reads; Tier 2 writes CREATE SCHEMA, CREATE TABLE and INSERT INTO ...
-SELECT (opteryx_iceberg.writes). Registered per-workspace via the existing
+Tier 1 reads; Tier 2 writes CREATE / DROP SCHEMA, CREATE TABLE [AS SELECT],
+INSERT INTO ... SELECT, CREATE OR REPLACE TABLE ... AS SELECT, TRUNCATE and DROP
+TABLE (opteryx_iceberg.writes). Registered per-workspace via the existing
 `opteryx.connectors.register_workspace(prefix, OpteryxConnector,
 catalog=IcebergMetastore, workspace=..., **iceberg_properties)` seam - no new
 routing mechanism needed.
@@ -11,14 +12,15 @@ Duck-type surface: OpteryxConnector calls a wider set of catalog methods than
 the formal `Metastore` ABC (see opteryx-core/opteryx/connectors/
 opteryx_connector.py). `load_dataset`, `get_relation`, `dataset_exists`,
 `list_datasets`, and `load_view` are implemented for real, since they sit on
-the plain-SELECT read path. `create_collection` and `create_dataset` are
-implemented; every other DDL/write/materialized-view/trigger-shaped call
-(DROP, RENAME, CTAS, ...) raises NotImplementedError.
+the plain-SELECT read path. `create_collection`, `drop_collection`,
+`create_dataset`, `create_dataset_with_files` and `drop_dataset` are
+implemented; RENAME, views and materialized views raise NotImplementedError.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 from opteryx_catalog.catalog.metastore import Metastore
@@ -31,6 +33,9 @@ from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.table.refs import SnapshotRefType
 from pyiceberg.typedef import EMPTY_DICT
 
+from opteryx_iceberg.access import READ
+from opteryx_iceberg.access import WriteAccess
+from opteryx_iceberg.access import check_access
 from opteryx_iceberg.dataset import IcebergDataset
 from opteryx_iceberg.egress import harden
 from opteryx_iceberg.fileio import PY_IO_IMPL
@@ -88,8 +93,12 @@ def check_tenant_properties(catalog_type: str, properties: dict) -> None:
     """Raise ValueError unless `properties` are a catalog binding IcebergMetastore accepts.
 
     Exposed so a binding WRITER can refuse a config before storing it; the
-    metastore runs it again on every construction regardless.
+    metastore runs it again on every construction regardless. `access` ("read", the
+    default, or "read_write") is this package's own setting and never reaches
+    pyiceberg.
     """
+    properties = dict(properties)
+    check_access(properties.pop("access", READ))
     if catalog_type != "rest":
         raise ValueError(
             f"opteryx-iceberg: catalog type {catalog_type!r} is not supported - only 'rest'."
@@ -194,12 +203,13 @@ class IcebergMetastore(Metastore):
         self,
         workspace: str,
         catalog_type: str = "rest",
+        access: str = READ,
         **properties,
     ):
         check_tenant_properties(catalog_type, properties)
-        self._open(workspace, catalog_type, properties)
+        self._open(workspace, catalog_type, access, properties)
 
-    def _open(self, workspace: str, catalog_type: str, properties: dict) -> None:
+    def _open(self, workspace: str, catalog_type: str, access: str, properties: dict) -> None:
         """
         Args:
             workspace: the Opteryx workspace prefix this instance was
@@ -220,6 +230,9 @@ class IcebergMetastore(Metastore):
                 registered under.
             catalog_type: pyiceberg catalog type ("rest", "sql", "hive",
                 "glue", ...). Only "rest" passes `check_tenant_properties`.
+            access: "read" (the default) or "read_write". Read-only refuses
+                every write before anything is asked of the catalog
+                (opteryx_iceberg.access).
             properties: forwarded to pyiceberg (e.g. `uri`, `warehouse`,
                 `token`, `credential`, `auth={...}`), which IcebergMetastore
                 has already checked. Values may be nested - pyiceberg's own
@@ -257,11 +270,13 @@ class IcebergMetastore(Metastore):
                 f"'py-io-impl' is not configurable (got {properties['py-io-impl']!r})."
             )
         self.workspace = workspace
+        check_access(access)
         iceberg_properties = {"py-io-impl": self._py_io_impl, **properties}
         if catalog_type == "rest":
             self._catalog = self._rest_catalog(workspace, iceberg_properties)
         else:
             self._catalog = load_catalog(workspace, type=catalog_type, **iceberg_properties)
+        self._access = WriteAccess(workspace, access, self._catalog)
         self.io = IcebergFileIO(properties, self._file_io.new_policy())
 
     @staticmethod
@@ -279,7 +294,7 @@ class IcebergMetastore(Metastore):
         # and take manifest reads off opteryx-core. The merged properties are
         # still the right ones to check identity against, so they are kept and
         # only the implementation is fixed.
-        return IcebergDataset(identifier, table, self._file_io(table.io.properties))
+        return IcebergDataset(identifier, table, self._file_io(table.io.properties), self._access)
 
     def load_view(self, identifier: str):
         # No Iceberg view-spec support in Tier 1. Callers (e.g.
@@ -448,18 +463,15 @@ class IcebergMetastore(Metastore):
     def create_dataset(self, identifier: str, schema, properties=None, author=None, location=None):
         """CREATE TABLE: a format-version 2, unpartitioned, unsorted Iceberg
         table with default properties (opteryx_iceberg.writes). Iceberg records
-        no author. A `location` is a CTAS's pending writers' - CTAS is not
-        supported, so it is refused rather than ignored."""
-        from opteryx_catalog.exceptions import DatasetAlreadyExists
-        from pyiceberg.exceptions import TableAlreadyExistsError
-
+        no author. A `location` belongs to a CTAS, which creates its table through
+        `create_dataset_with_files`, so it is refused here rather than ignored."""
         from opteryx_iceberg.writes import FORMAT_VERSION
         from opteryx_iceberg.writes import iceberg_schema
 
+        self._access.require("V1_CREATE_TABLE")
         if location is not None:
             raise NotImplementedError(
-                "opteryx-iceberg does not support CREATE TABLE ... AS SELECT - CREATE TABLE, "
-                "then INSERT INTO ... SELECT."
+                "opteryx-iceberg create_dataset does not take a location - the catalog chooses it."
             )
         if properties:
             raise NotImplementedError(
@@ -467,48 +479,160 @@ class IcebergMetastore(Metastore):
             )
         if schema is None:
             raise ValueError(f"opteryx-iceberg: CREATE TABLE {identifier} needs a schema.")
-        try:
+        with self._creating(identifier):
             self._catalog.create_table(
                 self._to_iceberg_identifier(identifier),
                 schema=iceberg_schema(schema),
                 properties={"format-version": str(FORMAT_VERSION)},
             )
-        except TableAlreadyExistsError as exc:
-            raise DatasetAlreadyExists(f"Dataset already exists: {identifier}") from exc
         return self.load_dataset(identifier)
 
-    def open_pending_data_file_writer(self, identifier: str, *args, **kwargs):
-        # The first call a CTAS makes, before any table exists.
-        raise NotImplementedError(
-            "opteryx-iceberg does not support CREATE TABLE ... AS SELECT - CREATE TABLE, "
-            "then INSERT INTO ... SELECT."
+    @contextmanager
+    def _creating(self, identifier: str):
+        """Around a call that creates `identifier`. "Already exists" and "no such
+        namespace" are believed only once the catalog confirms them: a service may
+        give either answer for a write it refuses, and then its own message is shown."""
+        from opteryx_catalog.exceptions import CollectionNotFound
+        from opteryx_catalog.exceptions import DatasetAlreadyExists
+        from pyiceberg.exceptions import TableAlreadyExistsError
+
+        from opteryx_iceberg.writes import table_is_there
+
+        namespace = identifier.rpartition(".")[0]
+        with self._access.refusals_explained():
+            try:
+                yield
+            except TableAlreadyExistsError as exc:
+                if not table_is_there(self._catalog, self._to_iceberg_identifier(identifier)):
+                    raise
+                raise DatasetAlreadyExists(f"Dataset already exists: {identifier}") from exc
+            except NoSuchNamespaceError as exc:
+                if self.collection_exists(namespace):
+                    raise
+                raise CollectionNotFound(f"Collection not found: {namespace}") from exc
+
+    def open_pending_data_file_writer(
+        self,
+        identifier: str,
+        schema,
+        sorted_by: str | None = None,
+        sorted_descending: bool = False,
+        write_options: dict | None = None,
+        statistics: bool = True,
+        location: str | None = None,
+    ):
+        """One data file of a CREATE TABLE ... AS SELECT, whose table does not exist
+        yet. The catalog stages the create, which says where the table will be and
+        creates nothing; the writer reports that as `.location`, and the engine
+        passes it back for each later file and to `create_dataset_with_files`."""
+        from opteryx_catalog.exceptions import DatasetAlreadyExists
+
+        from opteryx_iceberg.writes import open_data_file_writer
+
+        self._access.require("V1_CREATE_TABLE", "V1_UPDATE_TABLE")
+        if self.dataset_exists(identifier):
+            raise DatasetAlreadyExists(f"Dataset already exists: {identifier}")
+        table, io, _ = self._stage_create(identifier, schema, location)
+        return open_data_file_writer(
+            table,
+            io,
+            sorted_by=sorted_by,
+            sorted_descending=sorted_descending,
+            write_options=write_options,
+            statistics=statistics,
         )
 
+    def create_dataset_with_files(
+        self,
+        identifier: str,
+        schema,
+        *,
+        manifest: bytes,
+        author: str | None = None,
+        location: str | None = None,
+        commit_message: str | None = None,
+        read_sources=None,
+        produced_by: str | None = None,
+    ) -> IcebergDataset:
+        """CREATE TABLE ... AS SELECT's commit: the table and its first snapshot in
+        ONE catalog commit, so the table appears with its rows or not at all.
+        Iceberg records no author, message or provenance."""
+        from opteryx_iceberg.writes import create_with_files
+        from opteryx_iceberg.writes import refuse_materialized_view
+
+        refuse_materialized_view(produced_by)
+        self._access.require("V1_CREATE_TABLE", "V1_UPDATE_TABLE")
+        _, io, transaction = self._stage_create(identifier, schema, location)
+        with self._access.refusals_explained():
+            table = create_with_files(transaction, io, manifest)
+        return IcebergDataset(identifier, table, io, self._access)
+
+    def _stage_create(self, identifier: str, schema, location: str | None):
+        """(staged table, its FileIO, the transaction that creates it)."""
+        from opteryx_iceberg.writes import stage_create
+
+        with self._creating(identifier):
+            transaction = stage_create(
+                self._catalog, self._to_iceberg_identifier(identifier), schema, location
+            )
+        table = transaction._table
+        # The metastore's FileIO, never the staged table's own - see load_dataset.
+        return table, self._file_io(table.io.properties), transaction
+
     def drop_dataset(self, identifier: str, author: str | None = None) -> None:
-        raise NotImplementedError(
-            "opteryx-iceberg (Tier 1) is read-only - writing is Tier 2 scope."
-        )
+        """DROP TABLE: the table leaves the catalog. A purge is NOT requested, so
+        its files stay in storage unless the catalog removes them by its own policy."""
+        self._access.require("V1_DELETE_TABLE")
+        with self._access.refusals_explained():
+            try:
+                self._catalog.drop_table(self._to_iceberg_identifier(identifier))
+            except (NoSuchTableError, NoSuchNamespaceError) as exc:
+                if self.dataset_exists(identifier):
+                    raise  # still there: the service refused, and said "not found"
+                raise DatasetNotFound(identifier) from exc
 
     def drop_view(self, identifier: str, author: str | None = None) -> None:
         raise NotImplementedError(
-            "opteryx-iceberg (Tier 1) is read-only - writing is Tier 2 scope."
+            "opteryx-iceberg does not support Iceberg views."
         )
 
     def rename_dataset(self, identifier: str, new_identifier: str, author=None) -> None:
         raise NotImplementedError(
-            "opteryx-iceberg (Tier 1) is read-only - writing is Tier 2 scope."
+            "opteryx-iceberg does not support RENAME."
         )
 
     def create_collection(self, namespace: str, exists_ok: bool = False, author=None) -> None:
-        if exists_ok:
-            self._catalog.create_namespace_if_not_exists(self._to_iceberg_namespace(namespace))
-        else:
-            self._catalog.create_namespace(self._to_iceberg_namespace(namespace))
+        from opteryx_catalog.exceptions import CollectionAlreadyExists
+        from pyiceberg.exceptions import NamespaceAlreadyExistsError
+
+        self._access.require("V1_CREATE_NAMESPACE")
+        with self._access.refusals_explained():
+            try:
+                self._catalog.create_namespace(self._to_iceberg_namespace(namespace))
+            except NamespaceAlreadyExistsError as exc:
+                if not self.collection_exists(namespace):
+                    raise
+                if not exists_ok:
+                    raise CollectionAlreadyExists(f"Collection already exists: {namespace}") from exc
 
     def drop_collection(self, namespace: str, author=None) -> None:
-        raise NotImplementedError(
-            "opteryx-iceberg (Tier 1) is read-only - writing is Tier 2 scope."
-        )
+        """DROP SCHEMA: the catalog refuses a namespace that still holds anything."""
+        from opteryx_catalog.exceptions import CollectionNotEmpty
+        from opteryx_catalog.exceptions import CollectionNotFound
+        from pyiceberg.exceptions import NamespaceNotEmptyError
+
+        self._access.require("V1_DELETE_NAMESPACE")
+        with self._access.refusals_explained():
+            try:
+                self._catalog.drop_namespace(self._to_iceberg_namespace(namespace))
+            except NamespaceNotEmptyError as exc:
+                if not self._catalog.list_tables(self._to_iceberg_namespace(namespace)):
+                    raise  # no table in it: the service's message says what is
+                raise CollectionNotEmpty(f"Collection is not empty: {namespace}") from exc
+            except NoSuchNamespaceError as exc:
+                if self.collection_exists(namespace):
+                    raise
+                raise CollectionNotFound(f"Collection not found: {namespace}") from exc
 
     @staticmethod
     def _to_iceberg_identifier(identifier: str) -> tuple:
@@ -541,6 +665,7 @@ class UnrestrictedIcebergMetastore(IcebergMetastore):
         self,
         workspace: str,
         catalog_type: str = "rest",
+        access: str = READ,
         **properties,
     ):
-        self._open(workspace, catalog_type, properties)
+        self._open(workspace, catalog_type, access, properties)

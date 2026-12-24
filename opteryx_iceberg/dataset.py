@@ -1,8 +1,9 @@
 """IcebergDataset: wraps a pyiceberg.table.Table as an opteryx_catalog Dataset.
 
-Reads (Tier 1), and INSERT's two write calls (Tier 2): `open_data_file_writer`
-and `add_files` (opteryx_iceberg.writes). `append` and other write paths raise
-NotImplementedError.
+Reads (Tier 1), and the write calls of INSERT, CREATE OR REPLACE TABLE ... AS
+SELECT and TRUNCATE (Tier 2): `open_data_file_writer`, `add_files`,
+`truncate_and_add_files` and `truncate` (opteryx_iceberg.writes). `append` and
+other write paths raise NotImplementedError.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from pyiceberg.types import TimestampType
 from pyiceberg.types import TimestamptzType
 from pyiceberg.types import UUIDType
 
+from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.manifests import plan_data_files
 
 # Iceberg primitive -> Opteryx display type string, the vocabulary
@@ -321,14 +323,16 @@ class IcebergDataset(Dataset):
     # `Dataset.bounds_are_ordinal` for what mis-declaring this does.
     bounds_are_ordinal = True
 
-    def __init__(self, identifier: str, table, io):
+    def __init__(self, identifier: str, table, io, access: WriteAccess | None = None):
         """`io` is the FileIO manifests are read through - always the
         metastore's OpteryxFileIO / TenantFileIO, never `table.io` (see
         IcebergMetastore.load_dataset). Its `policy` also decides which data
-        files may be handed to opteryx-core."""
+        files may be handed to opteryx-core. `access` decides whether the table
+        may be written; without one it may not."""
         self.identifier = identifier
         self._table = table
         self._io = io
+        self._access = access or WriteAccess(identifier)
 
     @property
     def metadata(self) -> Any:
@@ -512,6 +516,7 @@ class IcebergDataset(Dataset):
         rugo with the table's Iceberg field-ids in its schema (opteryx_iceberg.writes)."""
         from opteryx_iceberg.writes import open_data_file_writer
 
+        self._access.require("V1_UPDATE_TABLE")
         return open_data_file_writer(
             self._table,
             self._io,
@@ -548,7 +553,49 @@ class IcebergDataset(Dataset):
             )
         if index_files:
             raise NotImplementedError("opteryx-iceberg tables carry no vector index files.")
-        self._table = append_files(self._table, self._io, manifest)
+        self._access.require("V1_UPDATE_TABLE")
+        with self._access.refusals_explained():
+            self._table = append_files(self._table, self._io, manifest)
+
+    def truncate_and_add_files(
+        self,
+        files=None,
+        author=None,
+        commit_message=None,
+        entries=None,
+        manifest: bytes | None = None,
+        produced_by: str | None = None,
+    ):
+        """CREATE OR REPLACE TABLE ... AS SELECT's commit: the files the engine
+        wrote become the table's whole contents in one snapshot
+        (opteryx_iceberg.writes.replace_files). Takes the engine's `manifest`
+        only, as `add_files` does; Iceberg records no author or message."""
+        from opteryx_iceberg.writes import refuse_materialized_view
+        from opteryx_iceberg.writes import replace_files
+
+        refuse_materialized_view(produced_by)
+        if files is not None or entries is not None or manifest is None:
+            raise NotImplementedError(
+                "opteryx-iceberg truncate_and_add_files takes the engine's `manifest` only - "
+                "not `files` or `entries`."
+            )
+        self._access.require("V1_UPDATE_TABLE")
+        with self._access.refusals_explained():
+            self._table = replace_files(self._table, self._io, manifest)
+
+    def truncate(self, author=None, commit_message=None, commit_truncation: bool = False):
+        """TRUNCATE: one snapshot with no files (opteryx_iceberg.writes.truncate_table).
+        Earlier snapshots still read. The native catalog's default is a truncation
+        it does not commit, which an Iceberg table cannot hold, so it is refused."""
+        from opteryx_iceberg.writes import truncate_table
+
+        if not commit_truncation:
+            raise NotImplementedError(
+                "opteryx-iceberg truncate always commits: pass commit_truncation=True."
+            )
+        self._access.require("V1_UPDATE_TABLE")
+        with self._access.refusals_explained():
+            self._table = truncate_table(self._table, self._io)
 
 
 def _reader_path(file_path: str) -> str:

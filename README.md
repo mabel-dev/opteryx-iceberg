@@ -2,7 +2,7 @@
 
 Read-only Apache Iceberg `Metastore`/`FileIO` backend for [opteryx-catalog](https://github.com/mabel-dev/opteryx-catalog), letting an Opteryx workspace query tables from an external Iceberg catalog (REST, SQL, Hive, Glue - whatever [pyiceberg](https://py.iceberg.apache.org/)'s own catalog loader supports) side by side with native Firestore/GCS-backed tables.
 
-Tier 1 is reads. Tier 2 is writes: `CREATE SCHEMA`, `CREATE TABLE` and `INSERT INTO ... SELECT` (see [Writing](#writing)). Serving Opteryx's own catalog as an Iceberg REST endpoint (Tier 3) is separate, later work.
+Tier 1 is reads. Tier 2 is writes: `CREATE`/`DROP SCHEMA`, `CREATE TABLE [AS SELECT]`, `INSERT INTO ... SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT`, `TRUNCATE` and `DROP TABLE` (see [Writing](#writing)). Serving Opteryx's own catalog as an Iceberg REST endpoint (Tier 3) is separate, later work.
 
 Kept as its own package - not merged into `opteryx-catalog` or `opteryx-core` - because it depends on `pyiceberg`, which pulls in `pydantic`. Both of those repos are deliberately free of that dependency chain; Iceberg support is optional, the same way `opteryx-access` is.
 
@@ -33,7 +33,7 @@ Do **not** pass `workspace=` yourself — `OpteryxConnector` injects it automati
 
 Native (Firestore/GCS-backed) workspaces are entirely unaffected - this only applies to workspaces explicitly registered with `catalog=IcebergMetastore`.
 
-**Catalog properties are an allow-list.** `IcebergMetastore` is for configuration a *tenant* supplies (a workspace's catalog binding), so it accepts only `catalog_type="rest"` and the properties `uri` (https), `warehouse`, `token`, `credential`, `scope`, `oauth2-server-uri` (https), `header.X-Iceberg-Access-Delegation`, `header.x-goog-user-project`, and `auth={"type": "google", "google": {"scopes": [...]}}` with a `uri` under `https://biglake.googleapis.com/`. Anything else raises `ValueError` before pyiceberg sees it: pyiceberg imports and calls the class an `auth.impl` or `py-*-impl` names, and its Google auth manager sends the process's own token to whatever `uri` says. `check_tenant_properties(catalog_type, properties)` is the same check, for a binding writer to refuse a config before storing it. A REST catalog's server cannot widen this either: a `/v1/config` response that changes `uri`, `auth`, `ssl`, the token/credential/OAuth keys, or any `header.*`, `rest.*`, `client.*` or `py-*` key is refused, and a table's FileIO is always the metastore's own (`TenantFileIO` here, `OpteryxFileIO` for the operator class) whatever `py-io-impl` the table's properties or load-table config name.
+**Catalog properties are an allow-list.** `IcebergMetastore` is for configuration a *tenant* supplies (a workspace's catalog binding), so it accepts only `catalog_type="rest"` and the properties `access`, `uri` (https), `warehouse`, `token`, `credential`, `scope`, `oauth2-server-uri` (https), `header.X-Iceberg-Access-Delegation`, `header.x-goog-user-project`, and `auth={"type": "google", "google": {"scopes": [...]}}` with a `uri` under `https://biglake.googleapis.com/`. Anything else raises `ValueError` before pyiceberg sees it: pyiceberg imports and calls the class an `auth.impl` or `py-*-impl` names, and its Google auth manager sends the process's own token to whatever `uri` says. `check_tenant_properties(catalog_type, properties)` is the same check, for a binding writer to refuse a config before storing it. A REST catalog's server cannot widen this either: a `/v1/config` response that changes `uri`, `auth`, `ssl`, the token/credential/OAuth keys, or any `header.*`, `rest.*`, `client.*` or `py-*` key is refused, and a table's FileIO is always the metastore's own (`TenantFileIO` here, `OpteryxFileIO` for the operator class) whatever `py-io-impl` the table's properties or load-table config name.
 
 **Locations are restricted too.** Every Iceberg file - metadata, manifests, and the data files opteryx-core scans - is opened with Opteryx's own identity, so a tenant's catalog could otherwise name the worker's local disk, or another workspace's data in a bucket Opteryx owns, and have it read for them. `IcebergMetastore` reads, writes and hands the engine only `gs://` and `s3://` objects whose bucket is a canonical name (lowercase; no percent-escapes, ports or userinfo) and is not one the deployment reserves. Anything else raises `PermissionError` before storage is touched. The reserved buckets are **required** configuration for a tenant catalog to be read at all - `OPTERYX_ICEBERG_RESERVED_BUCKETS`, a comma-separated list of `gs://<bucket>` / `s3://<bucket>` naming every bucket Opteryx's identity can read that is not a customer's lake (its native catalog's data, query results, scratch). Unset, every tenant read raises `RuntimeError` rather than protecting nothing. This is a stopgap: a customer bucket granted to Opteryx's shared identity stays reachable from any tenant's catalog until each workspace reads under an identity of its own. `UnrestrictedIcebergMetastore` keeps every location the reader supports, local paths included.
 
@@ -82,7 +82,7 @@ So when pointing Opteryx at a local/SQL Iceberg catalog, whoever wrote the table
 SqlCatalog("my_workspace", uri="sqlite:///.../catalog.db", warehouse="file:///...")
 
 # reader - the prefix here becomes the pyiceberg catalog name
-register_workspace("my_workspace", OpteryxConnector, catalog=UnrestrictedIcebergMetastore, catalog_type="sql", ...)
+register_workspace("my_workspace", OpteryxConnector, catalog=UnrestrictedIcebergMetastore, catalog_type="sql", ...)  # add access="read_write" to allow writes
 ```
 
 If you already have a SQL catalog written under a different name, either register the Opteryx workspace under that name or rewrite the `catalog_name` values in the catalog's metadata table.
@@ -117,13 +117,22 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 - **Merge-on-read delete files.** Iceberg v2 can express a delete either by rewriting the data file (copy-on-write) or by committing a *delete file* beside it (merge-on-read) that the reader must subtract at scan time. This package does not do that subtraction, so a table carrying delete files is **refused** with a `NotImplementedError` naming the cause, rather than read — reading it without applying them would return deleted rows as live data, silently.
 
   Copy-on-write tables are unaffected, and that is everything `pyiceberg` itself writes (it has no merge-on-read write path). **Spark, Flink and Trino do write merge-on-read deletes**, so this is the limitation most likely to be met on a remote catalog written by something other than pyiceberg. Lifting it means implementing positional and equality delete application.
-- Any write path: `CREATE`/`DROP`/`ALTER`/`INSERT`/`rename` all raise `NotImplementedError` — that's Tier 2.
+- Any write path — that's Tier 2, [below](#writing).
 - Iceberg views (Iceberg's view spec has no equivalent here yet).
 - Opteryx's own sketch-based pruning stats (`min_k_hashes`/histograms) — standard Iceberg manifests don't carry them; queries fall back to standard bounds-based pruning.
 - Some nested Iceberg types. A struct, a map with string keys, and a list with a struct or map at the bottom read as JSON text; a list of a plain scalar reads as an ARRAY. A list of lists of a scalar, a map whose keys are not strings, and a list of a scalar with no ARRAY element type are refused by `IcebergDataset.schema()` with the cause named, rather than misrepresented. Note this makes a table with *any* such column unreadable, including for a query that touches only its other columns.
 - Iceberg's own triggers/views listings (`list_views`/`list_triggers` return empty, which is the truthful answer for a Tier 1 reader rather than a stub).
 
 ## Writing
+
+**A connected catalog is read-only unless its configuration says `access="read_write"`.** This holds for both `IcebergMetastore` and `UnrestrictedIcebergMetastore`, so a caller that passes no setting cannot write. `access` is a normal binding setting (`"read"` or `"read_write"`, checked by `check_tenant_properties`) and never reaches pyiceberg. A read-only workspace refuses every write with `ReadOnlyConnectorError` before the service is asked for anything.
+
+With writes allowed, the service or the storage may still refuse (`opteryx_iceberg/access.py`):
+
+- If the REST service publishes the operations it offers and the write needs one that is missing, the write is refused before any file is written. This says what the service offers, not what the credential may do.
+- A 4xx (except 408) or a 501 is a final refusal: `WriteRefused`, with the status and the service's own message. The table is unchanged and the statement's files are removed.
+- A 404 or 409 is only reported as "not found", "already exists" or a lost race once the catalog confirms it. Otherwise the service's message is shown.
+- A 401 or 403 from storage is a `WriteRefused` naming the bucket. `DROP TABLE` does not touch storage, so a read-only bucket does not prevent it.
 
 `CREATE SCHEMA ws.ns`, `CREATE TABLE ws.ns.t (...)` and `INSERT INTO ws.ns.t SELECT ...` (`opteryx_iceberg/writes.py`):
 
@@ -132,7 +141,13 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 - Created tables are format-version 2, unpartitioned, unsorted, default properties. Types: BOOLEAN, INTEGER, BIGINT, REAL, DOUBLE, DATE, microsecond TIMESTAMP, VARCHAR, VARBINARY, UUID, DECIMAL(p ≤ 18); anything else is refused at CREATE TABLE.
 - Bounds are written for numeric, date, timestamp and decimal columns. String, binary and UUID columns get null and value counts but no bounds: the engine's string statistic is an 8-byte prefix key, from which a valid upper bound cannot be rebuilt.
 - Writes go to local files directly and to S3/GCS through opteryx-catalog's FileIO, built with opteryx-core's endpoint and credentials, under the same identity check as reads.
-- Refused by name: CTAS, DROP/RENAME, partitioned tables, nested columns, non-v2 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+- `CREATE TABLE ... AS SELECT` is a staged create: the catalog says where the table will be, the files are written there, and one commit creates the table with its first snapshot. The table appears with its rows or not at all.
+- `CREATE OR REPLACE TABLE ... AS SELECT` is one `overwrite` snapshot: the new files as ADDED entries, the old ones as DELETED entries. The table keeps its schema, so the SELECT must produce the same column names **and types**; a different type is refused before the commit.
+- `TRUNCATE` is one `delete` snapshot. An empty table is left as it is.
+- No replace or truncate deletes a data file, so earlier snapshots still read. Nothing here expires snapshots yet, so replaced files accumulate.
+- `DROP TABLE` does not request a purge: the table leaves the catalog and its files stay in storage, unless the catalog removes them by its own policy. `DROP SCHEMA` is refused while the namespace holds anything.
+- When a commit's outcome is unknown (a 5xx other than 501, a 408, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
+- Refused by name: RENAME, ALTER, MERGE/UPDATE/DELETE, materialized views, replacing a table that has delete files or an earlier partition spec, partitioned tables, nested columns, non-v2 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
 
 ## Local development
 

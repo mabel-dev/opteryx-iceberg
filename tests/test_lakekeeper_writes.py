@@ -40,6 +40,7 @@ def fixture(request):
         OpteryxConnector,
         catalog=UnrestrictedIcebergMetastore,
         catalog_type="rest",
+        access="read_write",
         **rest_properties(workspace),
     )
     session = opteryx.session(user="tests")
@@ -83,3 +84,35 @@ def test_pyiceberg_reads_the_rows(fixture):
     data = writable(fixture["table"]).scan().to_arrow().sort_by("id")
     assert data.column("id").to_pylist() == [1, 2, 3]
     assert data.column("name").to_pylist() == ["a", "b", "c"]
+
+
+def test_ctas_replace_truncate_and_drop(fixture):
+    """The staged create, the whole-table replace and the drops, over REST."""
+    session, catalog = fixture["session"], fixture["table"].catalog
+    prefix = fixture["name"].rpartition(".")[0]
+    name = f"{prefix}.c"
+    run(session, f"CREATE TABLE {name} AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name)")
+    created = catalog.load_table(f"{NAMESPACE}.c")
+    assert created.metadata.format_version == 2
+    assert [s.summary.operation.value for s in created.snapshots()] == ["append"]
+    location = created.metadata.location.rstrip("/")
+    paths = [task.file.file_path for task in writable(created).scan().plan_files()]
+    assert paths and all(path.startswith(f"{location}/data/") for path in paths)
+
+    run(session, f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM (VALUES (9, 'z')) AS v(id, name)")
+    assert rows(session, f"SELECT id, name FROM {name}") == [{"id": 9, "name": "z"}]
+    replaced = catalog.load_table(f"{NAMESPACE}.c")
+    assert replaced.current_snapshot().summary.operation.value == "overwrite"
+    assert writable(replaced).scan().to_arrow().to_pylist() == [{"id": 9, "name": "z"}]
+    first = created.current_snapshot().snapshot_id
+    assert rows(session, f"SELECT COUNT(*) AS n FROM {name} VERSION AS OF {first}") == [{"n": 2}]
+
+    run(session, f"TRUNCATE TABLE {name}")
+    assert rows(session, f"SELECT COUNT(*) AS n FROM {name}") == [{"n": 0}]
+
+    with pytest.raises(Exception, match="already exists"):
+        run(session, f"CREATE TABLE {name} AS SELECT 1 AS id")
+    with pytest.raises(Exception):  # the namespace still holds tables
+        run(session, f"DROP SCHEMA {prefix}")
+    run(session, f"DROP TABLE {name}")
+    assert not catalog.table_exists(f"{NAMESPACE}.c")
