@@ -216,6 +216,26 @@ def test_ctas_of_several_files_shares_one_location(lake, monkeypatch):
     assert lake.rows("SELECT COUNT(*), SUM(id) FROM {ws}.ns.c") == [(5000, 12502500)]
 
 
+def test_ctas_stages_its_create_once(lake, monkeypatch):
+    """Lakekeeper refuses to stage a create at a location that already has files,
+    so the create staged for the first file is the one the statement commits."""
+    from opteryx.planner.compaction import constants
+
+    stage, locations = SqlCatalog.create_table_transaction, []
+
+    def staged(self, *args, location=None, **kwargs):
+        locations.append(location)
+        return stage(self, *args, location=location, **kwargs)
+
+    monkeypatch.setattr(SqlCatalog, "create_table_transaction", staged)
+    monkeypatch.setattr(constants, "TARGET_SIZE_BYTES", 1)
+    lake.run("SET write_coalesce_rows = 1000")
+    lake.run("CREATE TABLE {ws}.ns.c AS SELECT g AS id FROM GENERATE_SERIES(1, 5000) AS g")
+    assert locations == [None]
+    assert len(list(lake.table("ns.c").scan().plan_files())) > 1
+    assert lake.rows("SELECT COUNT(*) FROM {ws}.ns.c") == [(5000,)]
+
+
 def test_ctas_onto_an_existing_name_is_refused(filled):
     with pytest.raises(Exception, match="already exists"):
         filled.run("CREATE TABLE {ws}.ns.t AS " + OTHER)

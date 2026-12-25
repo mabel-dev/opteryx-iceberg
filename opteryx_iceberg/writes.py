@@ -868,22 +868,28 @@ def truncate_table(table, io):
 # ── CREATE TABLE ... AS SELECT ────────────────────────────────────────────────
 
 
-def stage_create(catalog, identifier: tuple, schema: Any, location: str | None = None):
+class StagedLocation(str):
+    """Where a staged create puts its table, with the transaction that commits it.
+
+    The engine hands a statement's location back for each later file and for the
+    commit. The create must not be staged again then: a catalog may refuse a
+    location that already has files (Lakekeeper does)."""
+
+    def __new__(cls, transaction):
+        staged = super().__new__(cls, _location(transaction._table))
+        staged.transaction = transaction
+        return staged
+
+
+def stage_create(catalog, identifier: tuple, schema: Any):
     """The transaction that will create `identifier`. Nothing exists until it
     commits; the catalog has only said where the table will be."""
     transaction = catalog.create_table_transaction(
         identifier,
         schema=iceberg_schema(schema),
-        location=location,
         properties={"format-version": str(FORMAT_VERSION)},
     )
-    table = transaction._table
-    refuse_unwritable(table)
-    if location is not None and _location(table) != location.rstrip("/"):
-        raise ValueError(
-            f"Iceberg CREATE TABLE AS: the catalog put {'.'.join(identifier)} at "
-            f"{_location(table)!r}, but its files were written under {location!r}."
-        )
+    refuse_unwritable(transaction._table)
     return transaction
 
 

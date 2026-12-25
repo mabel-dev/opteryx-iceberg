@@ -535,13 +535,14 @@ class IcebergMetastore(Metastore):
         passes it back for each later file and to `create_dataset_with_files`."""
         from opteryx_catalog.exceptions import DatasetAlreadyExists
 
+        from opteryx_iceberg.writes import StagedLocation
         from opteryx_iceberg.writes import open_data_file_writer
 
         self._access.require("V1_CREATE_TABLE", "V1_UPDATE_TABLE")
         if self.dataset_exists(identifier):
             raise DatasetAlreadyExists(f"Dataset already exists: {identifier}")
-        table, io, _ = self._stage_create(identifier, schema, location)
-        return open_data_file_writer(
+        table, io, transaction = self._stage_create(identifier, schema, location)
+        writer = open_data_file_writer(
             table,
             io,
             sorted_by=sorted_by,
@@ -549,6 +550,8 @@ class IcebergMetastore(Metastore):
             write_options=write_options,
             statistics=statistics,
         )
+        writer.location = StagedLocation(transaction)
+        return writer
 
     def create_dataset_with_files(
         self,
@@ -576,13 +579,17 @@ class IcebergMetastore(Metastore):
         return IcebergDataset(identifier, table, io, self._access)
 
     def _stage_create(self, identifier: str, schema, location: str | None):
-        """(staged table, its FileIO, the transaction that creates it)."""
+        """(staged table, its FileIO, the transaction that creates it). A `location`
+        is the StagedLocation of the statement's first file: its create is staged."""
         from opteryx_iceberg.writes import stage_create
 
-        with self._creating(identifier):
-            transaction = stage_create(
-                self._catalog, self._to_iceberg_identifier(identifier), schema, location
-            )
+        if location is not None:
+            transaction = location.transaction
+        else:
+            with self._creating(identifier):
+                transaction = stage_create(
+                    self._catalog, self._to_iceberg_identifier(identifier), schema
+                )
         table = transaction._table
         # The metastore's FileIO, never the staged table's own - see load_dataset.
         return table, self._file_io(table.io.properties), transaction
