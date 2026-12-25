@@ -1,10 +1,13 @@
 """Whether a workspace's Iceberg catalog may be written, and what to say when
 something refuses.
 
-A connected catalog is READ-ONLY unless its configuration says
+A connected catalog is READ-ONLY unless the metastore is opened with
 `access="read_write"`: the lake is the customer's, and holding a credential that
-could write to it is not permission to. The default lives here, so a caller that
-passes no setting cannot write.
+could write to it is not permission to. In the hosted product that is the workspace
+property `writes`, set with `ALTER WORKSPACE`, never part of the saved catalog
+configuration. The engine asks (`IcebergMetastore.require_writes`) while it plans a
+statement; the checks here are the backstop. The default lives here, so a caller
+that passes no setting cannot write.
 
 With writes allowed, the catalog or the bucket can still say no. Every such
 refusal becomes one `WriteRefused` naming who refused, the status and the
@@ -121,8 +124,8 @@ class WriteAccess:
         if self.access != READ_WRITE:
             raise ReadOnlyConnectorError(
                 f"Workspace `{self.workspace}` is connected to its Iceberg catalog read-only, "
-                f"so nothing was changed. A workspace owner can allow writes by setting "
-                f"`access` to `{READ_WRITE}` in the workspace's catalog configuration."
+                f"so nothing was changed. A workspace owner can allow writes with "
+                f"`ALTER WORKSPACE {self.workspace} SET writes TO ON`."
             )
         from pyiceberg.catalog.rest import Capability
 

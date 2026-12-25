@@ -93,12 +93,15 @@ def check_tenant_properties(catalog_type: str, properties: dict) -> None:
     """Raise ValueError unless `properties` are a catalog binding IcebergMetastore accepts.
 
     Exposed so a binding WRITER can refuse a config before storing it; the
-    metastore runs it again on every construction regardless. `access` ("read", the
-    default, or "read_write") is this package's own setting and never reaches
-    pyiceberg.
+    metastore runs it again on every construction regardless. `access` is refused: it
+    is an argument of the metastore, taken from the workspace's `writes` property, and
+    a second copy in the binding could disagree with it.
     """
-    properties = dict(properties)
-    check_access(properties.pop("access", READ))
+    if "access" in properties:
+        raise ValueError(
+            "opteryx-iceberg: 'access' is not a catalog property. Writes are allowed or "
+            "refused with ALTER WORKSPACE <workspace> SET writes TO ON|OFF."
+        )
     if catalog_type != "rest":
         raise ValueError(
             f"opteryx-iceberg: catalog type {catalog_type!r} is not supported - only 'rest'."
@@ -283,6 +286,11 @@ class IcebergMetastore(Metastore):
     def _rest_catalog(workspace: str, properties: dict):
         # A tenant's address is reached only as a public https host (egress).
         return _TenantRestCatalog(workspace, **properties)
+
+    def require_writes(self) -> None:
+        """Raise `ReadOnlyConnectorError` if this workspace is read-only. opteryx-core
+        asks while it plans a write, so the statement's query is never run."""
+        self._access.require()
 
     def load_dataset(self, identifier: str, load_history: bool = False) -> IcebergDataset:
         table = self._load_table(identifier)

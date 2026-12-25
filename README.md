@@ -33,7 +33,7 @@ Do **not** pass `workspace=` yourself — `OpteryxConnector` injects it automati
 
 Native (Firestore/GCS-backed) workspaces are entirely unaffected - this only applies to workspaces explicitly registered with `catalog=IcebergMetastore`.
 
-**Catalog properties are an allow-list.** `IcebergMetastore` is for configuration a *tenant* supplies (a workspace's catalog binding), so it accepts only `catalog_type="rest"` and the properties `access`, `uri` (https), `warehouse`, `token`, `credential`, `scope`, `oauth2-server-uri` (https), `header.X-Iceberg-Access-Delegation`, `header.x-goog-user-project`, and `auth={"type": "google", "google": {"scopes": [...]}}` with a `uri` under `https://biglake.googleapis.com/`. Anything else raises `ValueError` before pyiceberg sees it: pyiceberg imports and calls the class an `auth.impl` or `py-*-impl` names, and its Google auth manager sends the process's own token to whatever `uri` says. `check_tenant_properties(catalog_type, properties)` is the same check, for a binding writer to refuse a config before storing it. A REST catalog's server cannot widen this either: a `/v1/config` response that changes `uri`, `auth`, `ssl`, the token/credential/OAuth keys, or any `header.*`, `rest.*`, `client.*` or `py-*` key is refused, and a table's FileIO is always the metastore's own (`TenantFileIO` here, `OpteryxFileIO` for the operator class) whatever `py-io-impl` the table's properties or load-table config name.
+**Catalog properties are an allow-list.** `IcebergMetastore` is for configuration a *tenant* supplies (a workspace's catalog binding), so it accepts only `catalog_type="rest"` and the properties `uri` (https), `warehouse`, `token`, `credential`, `scope`, `oauth2-server-uri` (https), `header.X-Iceberg-Access-Delegation`, `header.x-goog-user-project`, and `auth={"type": "google", "google": {"scopes": [...]}}` with a `uri` under `https://biglake.googleapis.com/`. Anything else raises `ValueError` before pyiceberg sees it: pyiceberg imports and calls the class an `auth.impl` or `py-*-impl` names, and its Google auth manager sends the process's own token to whatever `uri` says. `check_tenant_properties(catalog_type, properties)` is the same check, for a binding writer to refuse a config before storing it. A REST catalog's server cannot widen this either: a `/v1/config` response that changes `uri`, `auth`, `ssl`, the token/credential/OAuth keys, or any `header.*`, `rest.*`, `client.*` or `py-*` key is refused, and a table's FileIO is always the metastore's own (`TenantFileIO` here, `OpteryxFileIO` for the operator class) whatever `py-io-impl` the table's properties or load-table config name.
 
 **Locations are restricted too.** Every Iceberg file - metadata, manifests, and the data files opteryx-core scans - is opened with Opteryx's own identity, so a tenant's catalog could otherwise name the worker's local disk, or another workspace's data in a bucket Opteryx owns, and have it read for them. `IcebergMetastore` reads, writes and hands the engine only `gs://` and `s3://` objects whose bucket is a canonical name (lowercase; no percent-escapes, ports or userinfo) and is not one the deployment reserves. Anything else raises `PermissionError` before storage is touched. The reserved buckets are **required** configuration for a tenant catalog to be read at all - `OPTERYX_ICEBERG_RESERVED_BUCKETS`, a comma-separated list of `gs://<bucket>` / `s3://<bucket>` naming every bucket Opteryx's identity can read that is not a customer's lake (its native catalog's data, query results, scratch). Unset, every tenant read raises `RuntimeError` rather than protecting nothing. This is a stopgap: a customer bucket granted to Opteryx's shared identity stays reachable from any tenant's catalog until each workspace reads under an identity of its own. `UnrestrictedIcebergMetastore` keeps every location the reader supports, local paths included.
 
@@ -125,7 +125,17 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 
 ## Writing
 
-**A connected catalog is read-only unless its configuration says `access="read_write"`.** This holds for both `IcebergMetastore` and `UnrestrictedIcebergMetastore`, so a caller that passes no setting cannot write. `access` is a normal binding setting (`"read"` or `"read_write"`, checked by `check_tenant_properties`) and never reaches pyiceberg. A read-only workspace refuses every write with `ReadOnlyConnectorError` before the service is asked for anything.
+**A connected catalog is read-only unless the metastore is given `access="read_write"`.** This holds for both `IcebergMetastore` and `UnrestrictedIcebergMetastore`, so a caller that passes no setting cannot write. `access` (`"read"` or `"read_write"`) never reaches pyiceberg.
+
+In the hosted product the setting is a property of the workspace, off by default, which an owner changes with:
+
+```sql
+ALTER WORKSPACE my_workspace SET writes TO ON
+```
+
+The service that opens the catalog reads that property and passes `access`. It is not part of the catalog binding: `check_tenant_properties` refuses a configuration that contains `access`, so there is only one answer.
+
+A read-only workspace refuses every write with `ReadOnlyConnectorError`, whose message gives that statement. opteryx-core calls `IcebergMetastore.require_writes` while it plans, so the statement's query never runs; every write method checks again.
 
 With writes allowed, the service or the storage may still refuse (`opteryx_iceberg/access.py`):
 

@@ -201,13 +201,63 @@ def test_a_read_only_workspace_still_reads(service):
     assert morsel.column("id").to_pylist() == [1]
 
 
-def test_access_is_part_of_a_tenant_binding():
+PLANNED_WRITES = [
+    "INSERT INTO {ws}.ns.t SELECT id FROM {ws}.ns.t",
+    "INSERT INTO {ws}.ns.t VALUES (1)",
+    "CREATE TABLE {ws}.ns.c AS SELECT id FROM {ws}.ns.t",
+    "CREATE OR REPLACE TABLE {ws}.ns.t AS SELECT id FROM {ws}.ns.t",
+    "CREATE MATERIALIZED VIEW {ws}.ns.mv AS SELECT id FROM {ws}.ns.t",
+    "UPDATE {ws}.ns.t SET id = 3 WHERE id = 1",
+    "DELETE FROM {ws}.ns.t WHERE id = 1",
+    "MERGE INTO {ws}.ns.t AS a USING (SELECT id FROM {ws}.ns.t) AS b ON a.id = b.id "
+    "WHEN MATCHED THEN DELETE",
+    "ALTER TABLE {ws}.ns.t RENAME TO {ws}.ns.t2",
+    "ALTER TABLE {ws}.ns.t ADD COLUMN b BIGINT",
+    "ALTER TABLE {ws}.ns.t DROP COLUMN id",
+    "ALTER TABLE {ws}.ns.t RENAME COLUMN id TO b",
+    "ALTER TABLE {ws}.ns.t CLUSTER BY (id)",
+    "COMMENT ON TABLE {ws}.ns.t IS 'x'",
+    "OPTIMIZE TABLE {ws}.ns.t",
+    "ANALYZE TABLE {ws}.ns.t",
+    "EXPLAIN INSERT INTO {ws}.ns.t SELECT id FROM {ws}.ns.t",
+]
+
+
+@pytest.mark.parametrize("statement", PLANNED_WRITES + sorted(STATEMENTS.values()))
+def test_a_write_is_refused_before_its_query_runs(service, monkeypatch, statement):
+    session = service.session(None)
+    read = []
+    opened = fileio.OpteryxFileIO.new_input
+
+    def new_input(self, location):
+        if location.endswith(".parquet"):
+            read.append(location)
+        return opened(self, location)
+
+    monkeypatch.setattr(fileio.OpteryxFileIO, "new_input", new_input)
+    monkeypatch.setattr("opteryx.managers.execution.execute", read.append)
+    with pytest.raises(ReadOnlyConnectorError) as caught:
+        list(session.execute_to_morsels(statement.format(ws=service.workspace)))
+    assert str(caught.value).endswith(
+        f"A workspace owner can allow writes with "
+        f"`ALTER WORKSPACE {service.workspace} SET writes TO ON`."
+    )
+    assert read == []
+    assert service.writes == 0
+
+
+def test_access_is_not_part_of_a_tenant_binding():
+    """It comes from the workspace's `writes` property; a binding cannot carry a
+    second answer."""
     binding = {"uri": "https://catalog.example", "warehouse": "w"}
-    for access in ("read", "read_write"):
-        check_tenant_properties("rest", {**binding, "access": access})
-    for access in ("write", "READ_WRITE", "", None, True, ["read_write"]):
-        with pytest.raises(ValueError, match="'access' must be"):
+    for access in ("read", "read_write", None):
+        with pytest.raises(ValueError, match="ALTER WORKSPACE <workspace> SET writes"):
             check_tenant_properties("rest", {**binding, "access": access})
+
+
+def test_the_metastore_takes_access_as_an_argument():
+    binding = {"uri": "https://catalog.example", "warehouse": "w"}
+    for access in ("write", "READ_WRITE", "", None, True, ["read_write"]):
         with pytest.raises(ValueError, match="'access' must be"):
             IcebergMetastore("ws", access=access, **binding)
 
