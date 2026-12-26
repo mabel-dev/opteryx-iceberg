@@ -515,8 +515,6 @@ class IcebergDataset(Dataset):
         One read per vector, those of a Puffin file together and the files in parallel;
         the footer is not read, since the manifest says where each vector is and a
         vector carries its own length, checksum and (against the manifest) row count."""
-        # Not every opteryx-core this package installs beside has it, and only a table
-        # with deleted rows needs it.
         from rugo.puffin import read_deletion_vector
 
         by_file: dict[str, list] = {}
