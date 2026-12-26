@@ -1,14 +1,10 @@
 """Iceberg metadata reads through opteryx-core's own storage clients.
 
-Two FileIO surfaces share ONE read path:
-
-- `OpteryxFileIO` is a pyiceberg FileIO. IcebergMetastore installs it as the
-  catalog's `py-io-impl`, so a catalog that reads `metadata.json` itself
-  (SQL/Hive/Glue) reads it through this, and `opteryx_iceberg.manifests`
-  fetches the manifest list and manifests through one built per table from
-  the table's merged properties - never through `table.io`, which a REST
-  catalog can re-point by serving its own `py-io-impl`.
-- `IcebergFileIO` is the opteryx_catalog FileIO surface (`metastore.io`).
+`IcebergFileIO` is the opteryx_catalog FileIO surface: the metastore's own
+(`metastore.io`), and one per table built from the table's merged properties,
+which `opteryx_iceberg.manifests` reads the manifest list and manifests through.
+The FileIO pyiceberg needs for the catalogs it serves is in
+`opteryx_iceberg.pyiceberg_catalog`, over the same readers and writers.
 
 Each read is the whole object in ONE GET, via
 `opteryx.connectors.io_systems.create_filesystem` - the same S3 (SigV4
@@ -20,12 +16,12 @@ scheme for the life of the process, so every table's reads share one
 connection cache instead of dialling per table.
 
 Credentials and endpoint come from opteryx-core's configuration (the process
-environment / application default credentials), not from pyiceberg's
+environment / application default credentials), not from the catalog's
 properties. Where the properties name a different S3 endpoint or access key,
 or carry a vended GCS token, the read is refused rather than silently served
 under a different identity.
 
-Writes (Tier 2: CREATE TABLE / INSERT) go through the same two surfaces:
+Writes (Tier 2: CREATE TABLE / INSERT) go through the same surface:
 local files directly, S3 and GCS through opteryx_catalog's own FileIO
 (opteryx-core's filesystems are read-only) built with opteryx-core's S3
 endpoint and credentials, so a write runs under the identity reads do. The
@@ -36,9 +32,9 @@ Opteryx's access, not with the access of whoever wrote the catalog. A TENANT's
 catalog (IcebergMetastore) is therefore held to `TenantLocations`: gs:// and
 s3:// objects only, and none in a bucket the deployment reserves - otherwise a
 workspace's catalog could name the worker's own disk, or another workspace's
-native data, and have Opteryx read it for them. `TenantFileIO` is the FileIO
-that carries it; an operator's catalog (UnrestrictedIcebergMetastore) uses
-`OpteryxFileIO`, which admits every location the reader supports.
+native data, and have Opteryx read it for them. An operator's catalog
+(UnrestrictedIcebergMetastore) has `AnyLocation`, which admits every location the
+reader supports.
 """
 
 from __future__ import annotations
@@ -53,18 +49,9 @@ from opteryx.connectors.io_systems import create_filesystem
 from opteryx_catalog.iops.base import FileIO
 from opteryx_catalog.iops.base import InputFile as BaseInputFile
 from opteryx_catalog.iops.base import OutputFile as BaseOutputFile
-from pyiceberg.io import FileIO as PyIcebergFileIO
-from pyiceberg.io import InputFile as PyIcebergInputFile
-from pyiceberg.io import InputStream
-from pyiceberg.io import OutputFile as PyIcebergOutputFile
 
 from opteryx_iceberg.access import storage_refusals_explained
 from opteryx_iceberg.dataset import _reader_path
-
-# pyiceberg's `py-io-impl` values: OpteryxFileIO for an operator's catalog,
-# TenantFileIO for a tenant's - see IcebergMetastore.
-PY_IO_IMPL = "opteryx_iceberg.fileio.OpteryxFileIO"
-TENANT_PY_IO_IMPL = "opteryx_iceberg.fileio.TenantFileIO"
 
 # The buckets this deployment owns - its native catalog's data, query results,
 # scratch: anything Opteryx's identity can read that is not a customer's lake -
@@ -385,113 +372,6 @@ class _ObjectWriter:
             _catalog_io(protocol).delete(path)
 
 
-# ── pyiceberg surface ────────────────────────────────────────────────────────
-
-
-class OpteryxInputFile(PyIcebergInputFile):
-    """An Iceberg metadata file, fetched whole on first use."""
-
-    def __init__(self, location: str, reader: _ObjectReader):
-        super().__init__(location)
-        self._reader = reader
-        self._content: bytes | None = None
-
-    def _bytes(self) -> bytes:
-        if self._content is None:
-            self._content = self._reader.read(self.location)
-        return self._content
-
-    def __len__(self) -> int:
-        return len(self._bytes())
-
-    def exists(self) -> bool:
-        raise NotImplementedError(
-            "opteryx-iceberg's FileIO serves whole-object metadata reads only; exists() is "
-            "not on its read path."
-        )
-
-    def open(self, seekable: bool = True) -> InputStream:
-        return BytesIO(self._bytes())
-
-
-class OpteryxFileIO(PyIcebergFileIO):
-    """pyiceberg FileIO reading through opteryx-core (see module docstring), for
-    an operator's catalog: every location the reader supports."""
-
-    def __init__(self, properties: dict | None = None):
-        super().__init__(properties or {})
-        self.policy = self.new_policy()
-        self._reader = _ObjectReader(dict(self.properties), self.policy)
-
-    @staticmethod
-    def new_policy():
-        return AnyLocation()
-
-    def new_input(self, location: str) -> OpteryxInputFile:
-        return OpteryxInputFile(location, self._reader)
-
-    def new_output(self, location: str) -> PyIcebergOutputFile:
-        return OpteryxOutputFile(location, _ObjectWriter(dict(self.properties), self.policy))
-
-    def delete(self, location: str) -> None:
-        _ObjectWriter(dict(self.properties), self.policy).delete(location)
-
-
-class TenantFileIO(OpteryxFileIO):
-    """OpteryxFileIO for a tenant's catalog: `TenantLocations` only."""
-
-    @staticmethod
-    def new_policy():
-        return TenantLocations()
-
-
-class _PyIcebergOutputStream:
-    """pyiceberg's OutputStream protocol over one catalog/local write stream."""
-
-    def __init__(self, stream):
-        self._stream = stream
-
-    def write(self, data: bytes) -> int:
-        return self._stream.write(data)
-
-    def close(self) -> None:
-        self._stream.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if exc_type is None:
-            self._stream.close()
-        else:
-            self._stream.abort()
-
-
-class OpteryxOutputFile(PyIcebergOutputFile):
-    """An Iceberg metadata file pyiceberg writes (a SQL/Hive/Glue catalog's
-    metadata.json), through the same writer as data files and manifests."""
-
-    def __init__(self, location: str, writer: "_ObjectWriter"):
-        super().__init__(location)
-        self._writer = writer
-
-    def __len__(self) -> int:
-        raise NotImplementedError("opteryx-iceberg output files do not report a length.")
-
-    def exists(self) -> bool:
-        return self._writer.exists(self.location)
-
-    def to_input_file(self) -> OpteryxInputFile:
-        return OpteryxInputFile(
-            self.location, _ObjectReader(self._writer.properties, self._writer.policy)
-        )
-
-    def create(self, overwrite: bool = False) -> _PyIcebergOutputStream:
-        if not overwrite and self._writer.exists(self.location):
-            raise FileExistsError(f"refusing to overwrite {self.location!r}")
-        return _PyIcebergOutputStream(self._writer.open(self.location))
-
-
 # ── opteryx_catalog surface ──────────────────────────────────────────────────
 
 
@@ -521,8 +401,10 @@ class IcebergFileIO(FileIO):
     locations `policy` admits (`AnyLocation` / `TenantLocations`)."""
 
     def __init__(self, properties: dict | None, policy):
-        self._reader = _ObjectReader(dict(properties or {}), policy)
-        self._writer = _ObjectWriter(dict(properties or {}), policy)
+        self.properties = dict(properties or {})
+        self.policy = policy
+        self._reader = _ObjectReader(self.properties, policy)
+        self._writer = _ObjectWriter(self.properties, policy)
 
     def new_input(self, location: str) -> IcebergInputFile:
         return IcebergInputFile(location, self._reader)

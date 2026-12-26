@@ -1,8 +1,8 @@
 """A tenant's REST catalog cannot make Opteryx an HTTP client inside its own network.
 
-The catalog's `uri` and `oauth2-server-uri` are the tenant's, and pyiceberg's REST
-client would follow a redirect anywhere (https to http included), re-resolve the
-name for each connection, and quote the response body in its error. These tests
+The catalog's `uri` and `oauth2-server-uri` are the tenant's, and a plain
+HTTP session would follow a redirect anywhere (https to http included), re-resolve the
+name for each connection. These tests
 pin that a TENANT catalog's sessions (opteryx_iceberg.egress) connect only to a
 public address - the one that was checked - never follow a redirect, never speak
 plain http, and still verify TLS against the hostname. An operator's catalog is
@@ -34,8 +34,7 @@ from opteryx_iceberg.egress import BlockedAddress
 from opteryx_iceberg.egress import harden
 from opteryx_iceberg.egress import is_public
 from opteryx_iceberg.egress import public_address
-from opteryx_iceberg.metastore import _GuardedRestCatalog
-from opteryx_iceberg.metastore import _TenantRestCatalog
+from opteryx_iceberg.rest import RestCatalog
 
 LOOPBACK = ipaddress.ip_address("127.0.0.1")
 
@@ -365,7 +364,7 @@ def test_the_connection_goes_to_the_address_that_was_checked(server, loopback_is
 
 @pytest.fixture
 def trusted_ca(monkeypatch):
-    """Every hardened session trusts `ca` - pyiceberg's own `ssl` property is
+    """Every hardened session trusts `ca` - the `ssl` property is
     outside the tenant allow-list, so this is the test's way in."""
     holder = {}
     real = egress.harden
@@ -375,7 +374,7 @@ def trusted_ca(monkeypatch):
         session.verify = holder["ca"]
         return session
 
-    monkeypatch.setattr("opteryx_iceberg.metastore.harden", with_ca)
+    monkeypatch.setattr("opteryx_iceberg.rest.harden", with_ca)
     return holder
 
 
@@ -385,8 +384,8 @@ def test_a_tenant_catalog_works_against_a_public_https_catalog(
     catalog = server({"/v1/config": CONFIG, "/v1/namespaces": NAMESPACES})
     trusted_ca["ca"] = catalog.ca
     with _resolving({"catalog.test": ["127.0.0.1"]}):
-        rest = _TenantRestCatalog(
-            "ws", uri=f"https://catalog.test:{catalog.port}", warehouse="w", **{"py-io-impl": "x"}
+        rest = RestCatalog(
+            {"uri": f"https://catalog.test:{catalog.port}", "warehouse": "w"}, tenant=True
         )
         assert rest.list_namespaces() == [("ns",)]
 
@@ -400,31 +399,41 @@ def test_a_tenant_catalog_will_not_follow_its_config_redirect(
         _resolving({"catalog.test": ["127.0.0.1"]}),
         pytest.raises(requests.exceptions.TooManyRedirects),
     ):
-        _TenantRestCatalog("ws", uri=f"https://catalog.test:{catalog.port}", warehouse="w")
+        RestCatalog(
+            {"uri": f"https://catalog.test:{catalog.port}", "warehouse": "w"}, tenant=True
+        )
     assert catalog.requests == [("GET", "/v1/config?warehouse=w")]
 
 
 def test_the_oauth_token_request_is_held_to_the_same_rule(no_socket):
-    """pyiceberg fetches a `credential`'s token the moment it builds a session -
-    before any catalog request - so the hardening must already be in place."""
+    """A `credential`'s token is fetched as the catalog is opened - before any catalog request - so the hardening must already be in place."""
     with (
         _resolving({"catalog.test": ["8.8.8.8"], "internal.example": ["10.142.0.7"]}),
         pytest.raises(requests.ConnectionError, match="internal.example.*not at a public"),
     ):
-        _TenantRestCatalog(
-            "ws",
-            uri="https://catalog.test",
-            warehouse="w",
-            credential="id:secret",
-            **{"oauth2-server-uri": "https://internal.example/v1/oauth/tokens"},
+        RestCatalog(
+            {
+                "uri": "https://catalog.test",
+                "warehouse": "w",
+                "credential": "id:secret",
+                "oauth2-server-uri": "https://internal.example/v1/oauth/tokens",
+            },
+            tenant=True,
         )
 
 
-def test_an_operator_catalog_is_not_hardened(server):
-    """A local Lakekeeper or a VPC service is a legitimate operator catalog."""
-    catalog = _GuardedRestCatalog.__new__(_GuardedRestCatalog)
-    session = requests.Session()
-    catalog.properties = {}
-    catalog._config_headers(session)
-    assert session.max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
-    assert type(session.get_adapter("https://x")) is requests.adapters.HTTPAdapter
+def test_an_operator_catalog_is_not_hardened(server, monkeypatch):
+    """A local Lakekeeper or a VPC service is a legitimate operator catalog: here
+    127.0.0.1, which a tenant's catalog is refused, with the operator's own CA."""
+    # an operator's client honours the process's proxies, and `make ci` sets a dead one
+    monkeypatch.setenv("NO_PROXY", "catalog.test")
+    monkeypatch.setenv("no_proxy", "catalog.test")
+    catalog = server({"/v1/config": CONFIG, "/v1/namespaces": NAMESPACES})
+    properties = {
+        "uri": f"https://catalog.test:{catalog.port}",
+        "ssl": {"cabundle": catalog.ca},
+    }
+    with _resolving({"catalog.test": ["127.0.0.1"]}):
+        assert RestCatalog(properties, tenant=False).list_namespaces() == [("ns",)]
+        with pytest.raises(requests.ConnectionError, match="not at a public address"):
+            RestCatalog(properties, tenant=True)

@@ -1,5 +1,5 @@
-"""IcebergMetastore: wraps pyiceberg's own catalog loader (REST/SQL/Hive/Glue,
-whichever `catalog_type`/`uri` selects) as an opteryx_catalog Metastore.
+"""IcebergMetastore: an Iceberg catalog (REST/SQL/Hive/Glue, whichever
+`catalog_type` selects) as an opteryx_catalog Metastore.
 
 Tier 1 reads; Tier 2 writes CREATE / DROP SCHEMA, CREATE TABLE [AS SELECT],
 INSERT INTO ... SELECT, CREATE OR REPLACE TABLE ... AS SELECT, TRUNCATE and DROP
@@ -26,23 +26,26 @@ from urllib.parse import urlsplit
 from opteryx_catalog.catalog.metastore import Metastore
 from opteryx_catalog.exceptions import DatasetNotFound
 from opteryx_catalog.exceptions import TagNotFound
-from pyiceberg.catalog import load_catalog
-from pyiceberg.catalog.rest import RestCatalog
-from pyiceberg.exceptions import NoSuchNamespaceError
-from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.table.refs import SnapshotRefType
-from pyiceberg.typedef import EMPTY_DICT
 
+from opteryx_iceberg.access import CREATE_NAMESPACE
+from opteryx_iceberg.access import CREATE_TABLE
+from opteryx_iceberg.access import DROP_NAMESPACE
+from opteryx_iceberg.access import DROP_TABLE
 from opteryx_iceberg.access import READ
+from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.access import check_access
 from opteryx_iceberg.dataset import IcebergDataset
-from opteryx_iceberg.egress import harden
-from opteryx_iceberg.fileio import PY_IO_IMPL
-from opteryx_iceberg.fileio import TENANT_PY_IO_IMPL
+from opteryx_iceberg.errors import NamespaceAlreadyExists
+from opteryx_iceberg.errors import NamespaceNotEmpty
+from opteryx_iceberg.errors import NoSuchNamespace
+from opteryx_iceberg.errors import NoSuchTable
+from opteryx_iceberg.errors import TableAlreadyExists
+from opteryx_iceberg.fileio import AnyLocation
 from opteryx_iceberg.fileio import IcebergFileIO
-from opteryx_iceberg.fileio import OpteryxFileIO
-from opteryx_iceberg.fileio import TenantFileIO
+from opteryx_iceberg.fileio import TenantLocations
+from opteryx_iceberg.metadata import TAG
+from opteryx_iceberg.rest import RestCatalog
 
 # The catalog properties IcebergMetastore accepts - everything a workspace's
 # catalog binding can carry, decided from what the hosted product offers
@@ -50,9 +53,9 @@ from opteryx_iceberg.fileio import TenantFileIO
 # Catalog" guide): a REST catalog's address and warehouse, a stored bearer
 # token or OAuth2 client credential, Polaris' scope and token endpoint, two
 # documented headers, and Google auth to BigLake. Anything else is REFUSED,
-# never dropped: pyiceberg imports and calls classes named in its config
-# (`auth.impl`, `py-*-impl`), sends ambient credentials to whatever `uri` says
-# (`auth.type`), and reads local files (`ssl`, `auth.google.credentials_path`).
+# never dropped: a REST client sends ambient credentials to whatever `uri` says
+# (`auth.type`, `rest.sigv4-enabled`) and reads local files (`ssl`), and pyiceberg
+# imports and calls classes named in its config (`py-*-impl`).
 TENANT_PROPERTIES = frozenset(
     {"uri", "warehouse", "token", "credential", "scope", "oauth2-server-uri", "auth"}
 )
@@ -61,26 +64,6 @@ TENANT_HEADERS = frozenset({"header.x-iceberg-access-delegation", "header.x-goog
 # Ambient Google credentials go to this address and nowhere else. A string prefix,
 # not a parsed hostname, so no URL-parser differential can move the token.
 GOOGLE_AUTH_URI_PREFIX = "https://biglake.googleapis.com/"
-
-# Properties pyiceberg uses to address, authenticate or load code for its REST
-# session. A REST server's /v1/config `defaults` and `overrides` are merged into
-# the client's properties BEFORE that session is built, so without this check the
-# server - an address the binding chose - could set `auth.type=custom` itself.
-_TRANSPORT_KEYS = frozenset(
-    {
-        "uri",
-        "auth",
-        "ssl",
-        "token",
-        "credential",
-        "scope",
-        "audience",
-        "resource",
-        "oauth2-server-uri",
-        "botocore_session",
-    }
-)
-_TRANSPORT_PREFIXES = ("header.", "rest.", "client.", "py-")
 
 
 def _require_https(name: str, value: str) -> None:
@@ -135,56 +118,10 @@ def check_tenant_properties(catalog_type: str, properties: dict) -> None:
             )
 
 
-class _GuardedRestCatalog(RestCatalog):
-    """pyiceberg's RestCatalog, minus the server's ability to reconfigure the client."""
-
-    def _fetch_config(self) -> None:
-        configured = dict(self.properties)
-        super()._fetch_config()
-        served = sorted(
-            key
-            for key in configured.keys() | self.properties.keys()
-            if (key in _TRANSPORT_KEYS or key.startswith(_TRANSPORT_PREFIXES))
-            and configured.get(key) != self.properties.get(key)
-        )
-        if served:
-            raise ValueError(
-                f"opteryx-iceberg: the REST catalog's /v1/config tried to set {served}. A catalog "
-                "server may not change how Opteryx addresses, authenticates to, or loads code for it."
-            )
-
-    def _load_file_io(self, properties=EMPTY_DICT, location=None):
-        # A table's FileIO is built from the catalog's properties under the table's
-        # metadata properties and the load-table `config` - all of which the catalog's
-        # owner writes - and pyiceberg imports and calls whatever `py-io-impl` that
-        # names. It is fixed to the catalog's OWN configured `py-io-impl` (OpteryxFileIO
-        # or TenantFileIO, set by IcebergMetastore), which `_fetch_config` already
-        # refuses a server changing - so what is served for a table cannot swap it.
-        return super()._load_file_io(
-            {**properties, "py-io-impl": self.properties["py-io-impl"]}, location
-        )
-
-
-class _TenantRestCatalog(_GuardedRestCatalog):
-    """`_GuardedRestCatalog` for a tenant's catalog: every session pyiceberg makes
-    reaches only public https addresses, pinned, with no redirects
-    (opteryx_iceberg.egress).
-
-    Hooked at `_config_headers` because it is the first thing pyiceberg's
-    `_create_session` does with a new session - before the /v1/config request
-    (`_fetch_config` builds its own session the same way) and before the legacy
-    OAuth2 manager fetches a token from `oauth2-server-uri` on that session.
-    """
-
-    def _config_headers(self, session) -> None:
-        harden(session)
-        super()._config_headers(session)
-
-
 class IcebergMetastore(Metastore):
     """An Iceberg catalog as an opteryx_catalog Metastore, for configuration a
     TENANT supplies - a workspace's catalog binding. Properties are checked
-    against `check_tenant_properties` before pyiceberg sees them.
+    against `check_tenant_properties` before the catalog client sees them.
 
     `UnrestrictedIcebergMetastore` is the same class without that check, for
     configuration only the deployment's operator can write.
@@ -196,11 +133,10 @@ class IcebergMetastore(Metastore):
     # `Metastore.serves_catalog_records`.
     serves_catalog_records: bool = False
 
-    # The FileIO every Iceberg file is read and written through: a tenant's
-    # catalog may name only `TenantLocations` (opteryx_iceberg.fileio), because
-    # each of those locations is opened with Opteryx's own identity.
-    _file_io = TenantFileIO
-    _py_io_impl = TENANT_PY_IO_IMPL
+    # Where a catalog may say its files are. A tenant's may name only
+    # `TenantLocations` (opteryx_iceberg.fileio), because each of those locations
+    # is opened with Opteryx's own identity.
+    _locations = TenantLocations
 
     def __init__(
         self,
@@ -220,8 +156,8 @@ class IcebergMetastore(Metastore):
                 resolver). Passed straight through as pyiceberg's catalog
                 *name*: `load_catalog(workspace, ...)`.
 
-                For REST/Hive/Glue that name is a local label and nothing
-                on the wire depends on it. For `catalog_type="sql"` it is
+                A REST catalog has no use for a name, and for Hive/Glue it is
+                a local label. For `catalog_type="sql"` it is
                 part of the data: pyiceberg's `SqlCatalog` stores its name
                 in the `catalog_name` column of its metadata tables and
                 filters every lookup on it, so tables written under a
@@ -231,18 +167,18 @@ class IcebergMetastore(Metastore):
                 Whoever wrote a SQL catalog must therefore have used the
                 same catalog name as the Opteryx workspace prefix it is
                 registered under.
-            catalog_type: pyiceberg catalog type ("rest", "sql", "hive",
+            catalog_type: "rest", or a type pyiceberg has ("sql", "hive",
                 "glue", ...). Only "rest" passes `check_tenant_properties`.
             access: "read" (the default) or "read_write". Read-only refuses
                 every write before anything is asked of the catalog
                 (opteryx_iceberg.access).
-            properties: forwarded to pyiceberg (e.g. `uri`, `warehouse`,
+            properties: the catalog's own (e.g. `uri`, `warehouse`,
                 `token`, `credential`, `auth={...}`), which IcebergMetastore
                 has already checked. Values may be nested - pyiceberg's own
                 config shapes, such as
                 `auth={"type": "google", "google": {"scopes": [...]}}`, are
                 used directly. A REST catalog is built as
-                `_GuardedRestCatalog`, so what its server serves cannot
+                `opteryx_iceberg.rest.RestCatalog`: what its server serves cannot
                 reconfigure the client or name the table FileIO.
 
         This class used to accept flat `auth_type`/`google_auth_scopes`
@@ -257,35 +193,38 @@ class IcebergMetastore(Metastore):
         for retired in ("auth_type", "google_auth_scopes"):
             if retired in properties:
                 raise ValueError(
-                    f"opteryx-iceberg: {retired!r} is retired - pass pyiceberg's own "
+                    f"opteryx-iceberg: {retired!r} is retired - pass the "
                     'nested form instead, e.g. auth={"type": "google", "google": '
                     '{"scopes": ["https://www.googleapis.com/auth/cloud-platform"]}}.'
                 )
         # Iceberg metadata files (manifest lists, manifests, metadata.json) are
         # ALWAYS read through opteryx-core's storage clients - one GET each, no
         # HEAD, warm connections, and the identity check in
-        # opteryx_iceberg.fileio - never through another FileIO. A caller's
-        # `py-io-impl` would be overridden for every manifest read (see
-        # load_dataset), so it is refused rather than silently ignored.
+        # opteryx_iceberg.fileio - never through another FileIO, so a caller's
+        # `py-io-impl` is refused rather than silently ignored.
         if "py-io-impl" in properties:
             raise ValueError(
-                "opteryx-iceberg reads all Iceberg metadata through OpteryxFileIO; "
+                "opteryx-iceberg reads all Iceberg metadata through opteryx-core; "
                 f"'py-io-impl' is not configurable (got {properties['py-io-impl']!r})."
             )
         self.workspace = workspace
         check_access(access)
-        iceberg_properties = {"py-io-impl": self._py_io_impl, **properties}
         if catalog_type == "rest":
-            self._catalog = self._rest_catalog(workspace, iceberg_properties)
+            # A tenant's address is reached only as a public https host (egress): any
+            # catalog is a tenant's but one whose locations are unrestricted.
+            tenant = self._locations is not AnyLocation
+            self._catalog = RestCatalog(properties, tenant)
         else:
-            self._catalog = load_catalog(workspace, type=catalog_type, **iceberg_properties)
+            try:
+                from opteryx_iceberg.pyiceberg_catalog import PyIcebergCatalog
+            except ModuleNotFoundError as err:
+                raise ModuleNotFoundError(
+                    f"Iceberg catalog type {catalog_type!r} needs pyiceberg: "
+                    "pip install 'opteryx-iceberg[pyiceberg]'"
+                ) from err
+            self._catalog = PyIcebergCatalog.load(workspace, catalog_type, properties)
         self._access = WriteAccess(workspace, access, self._catalog)
-        self.io = IcebergFileIO(properties, self._file_io.new_policy())
-
-    @staticmethod
-    def _rest_catalog(workspace: str, properties: dict):
-        # A tenant's address is reached only as a public https host (egress).
-        return _TenantRestCatalog(workspace, **properties)
+        self.io = IcebergFileIO(properties, self._locations())
 
     def require_writes(self) -> None:
         """Raise `ReadOnlyConnectorError` if this workspace is read-only. opteryx-core
@@ -294,15 +233,13 @@ class IcebergMetastore(Metastore):
 
     def load_dataset(self, identifier: str, load_history: bool = False) -> IcebergDataset:
         table = self._load_table(identifier)
-        # NOT `table.io`. pyiceberg builds a table's FileIO from the catalog's
-        # properties overlaid with what the catalog SERVES for that table (a
-        # REST load-table `config`, storage credentials), and a served
-        # `py-io-impl` wins - Lakekeeper's default warehouse serves
-        # `pyiceberg.io.fsspec.FsspecFileIO`, which would replace OpteryxFileIO
-        # and take manifest reads off opteryx-core. The merged properties are
-        # still the right ones to check identity against, so they are kept and
-        # only the implementation is fixed.
-        return IcebergDataset(identifier, table, self._file_io(table.io.properties), self._access)
+        # `table.properties` include what the catalog SERVES for that table (a REST
+        # load-table `config`, storage credentials). They are what the identity
+        # check needs; which FileIO reads the files is never theirs to choose.
+        return IcebergDataset(identifier, table, self._table_io(table), self._access)
+
+    def _table_io(self, table) -> IcebergFileIO:
+        return IcebergFileIO(table.properties, self._locations())
 
     def load_view(self, identifier: str):
         # No Iceberg view-spec support in Tier 1. Callers (e.g.
@@ -343,11 +280,12 @@ class IcebergMetastore(Metastore):
         name here becomes `ns.ns.t` and every lookup built from it fails with
         DatasetNotFound.
 
-        pyiceberg returns the FULL identifier tuple ("ns", "t") - the namespace
+        The catalog returns the FULL identifier tuple ("ns", "t") - the namespace
         is the leading part and the table name is the last element, nested
         namespaces included (("a", "b", "t") is table "t" in namespace "a.b").
         """
-        return [identifier[-1] for identifier in self._catalog.list_tables(namespace)]
+        tables = self._catalog.list_tables(self._to_iceberg_namespace(namespace))
+        return [identifier[-1] for identifier in tables]
 
     # ------------------------------------------------------------------
     # information_schema's listing surface.
@@ -370,7 +308,7 @@ class IcebergMetastore(Metastore):
     def list_collections(self) -> Iterable[str]:
         """Namespaces, dotted, matching the shape `list_datasets` takes back.
 
-        pyiceberg hands back tuples ("ns",) / ("a", "b") for nested
+        The catalog hands back tuples ("ns",) / ("a", "b") for nested
         namespaces; opteryx speaks one dotted string.
         """
         return [".".join(namespace) for namespace in self._catalog.list_namespaces()]
@@ -431,7 +369,7 @@ class IcebergMetastore(Metastore):
             (
                 {"name": name, "snapshot-id": ref.snapshot_id}
                 for name, ref in refs.items()
-                if ref.snapshot_ref_type == SnapshotRefType.TAG
+                if ref.kind == TAG
             ),
             key=lambda tag: tag["name"],
         )
@@ -452,20 +390,20 @@ class IcebergMetastore(Metastore):
         answering with a branch head would be a different question answered.
         """
         ref = self._load_table(identifier).metadata.refs.get(name)
-        if ref is None or ref.snapshot_ref_type != SnapshotRefType.TAG:
+        if ref is None or ref.kind != TAG:
             raise TagNotFound(f"Tag not found: {name} on {identifier}")
         return ref.snapshot_id
 
     def _load_table(self, identifier: str):
-        """`load_table`, with pyiceberg's misses translated at the boundary.
+        """`load_table`, with the catalog's misses translated at the boundary.
 
         The same translation `load_dataset` performs - kept in one place so a
         tag lookup against a table that does not exist reports the missing
-        TABLE rather than a pyiceberg exception type.
+        TABLE rather than this package's own exception type.
         """
         try:
             return self._catalog.load_table(self._to_iceberg_identifier(identifier))
-        except (NoSuchTableError, NoSuchNamespaceError) as exc:
+        except (NoSuchTable, NoSuchNamespace) as exc:
             raise DatasetNotFound(identifier) from exc
 
     def create_dataset(self, identifier: str, schema, properties=None, author=None, location=None):
@@ -476,7 +414,7 @@ class IcebergMetastore(Metastore):
         from opteryx_iceberg.writes import FORMAT_VERSION
         from opteryx_iceberg.writes import iceberg_schema
 
-        self._access.require("V1_CREATE_TABLE")
+        self._access.require(CREATE_TABLE)
         if location is not None:
             raise NotImplementedError(
                 "opteryx-iceberg create_dataset does not take a location - the catalog chooses it."
@@ -502,7 +440,6 @@ class IcebergMetastore(Metastore):
         give either answer for a write it refuses, and then its own message is shown."""
         from opteryx_catalog.exceptions import CollectionNotFound
         from opteryx_catalog.exceptions import DatasetAlreadyExists
-        from pyiceberg.exceptions import TableAlreadyExistsError
 
         from opteryx_iceberg.writes import table_is_there
 
@@ -510,11 +447,11 @@ class IcebergMetastore(Metastore):
         with self._access.refusals_explained():
             try:
                 yield
-            except TableAlreadyExistsError as exc:
+            except TableAlreadyExists as exc:
                 if not table_is_there(self._catalog, self._to_iceberg_identifier(identifier)):
                     raise
                 raise DatasetAlreadyExists(f"Dataset already exists: {identifier}") from exc
-            except NoSuchNamespaceError as exc:
+            except NoSuchNamespace as exc:
                 if self.collection_exists(namespace):
                     raise
                 raise CollectionNotFound(f"Collection not found: {namespace}") from exc
@@ -538,19 +475,19 @@ class IcebergMetastore(Metastore):
         from opteryx_iceberg.writes import StagedLocation
         from opteryx_iceberg.writes import open_data_file_writer
 
-        self._access.require("V1_CREATE_TABLE", "V1_UPDATE_TABLE")
+        self._access.require(CREATE_TABLE, UPDATE_TABLE)
         if self.dataset_exists(identifier):
             raise DatasetAlreadyExists(f"Dataset already exists: {identifier}")
-        table, io, transaction = self._stage_create(identifier, schema, location)
+        table = self._stage_create(identifier, schema, location)
         writer = open_data_file_writer(
             table,
-            io,
+            self._table_io(table),
             sorted_by=sorted_by,
             sorted_descending=sorted_descending,
             write_options=write_options,
             statistics=statistics,
         )
-        writer.location = StagedLocation(transaction)
+        writer.location = StagedLocation(table)
         return writer
 
     def create_dataset_with_files(
@@ -572,36 +509,31 @@ class IcebergMetastore(Metastore):
         from opteryx_iceberg.writes import refuse_materialized_view
 
         refuse_materialized_view(produced_by)
-        self._access.require("V1_CREATE_TABLE", "V1_UPDATE_TABLE")
-        _, io, transaction = self._stage_create(identifier, schema, location)
+        self._access.require(CREATE_TABLE, UPDATE_TABLE)
+        staged = self._stage_create(identifier, schema, location)
+        io = self._table_io(staged)
         with self._access.refusals_explained():
-            table = create_with_files(transaction, io, manifest)
+            table = create_with_files(staged, io, manifest)
         return IcebergDataset(identifier, table, io, self._access)
 
     def _stage_create(self, identifier: str, schema, location: str | None):
-        """(staged table, its FileIO, the transaction that creates it). A `location`
-        is the StagedLocation of the statement's first file: its create is staged."""
+        """The table a create will make, staged. A `location` is the StagedLocation
+        of the statement's first file: its create is staged already."""
         from opteryx_iceberg.writes import stage_create
 
         if location is not None:
-            transaction = location.transaction
-        else:
-            with self._creating(identifier):
-                transaction = stage_create(
-                    self._catalog, self._to_iceberg_identifier(identifier), schema
-                )
-        table = transaction._table
-        # The metastore's FileIO, never the staged table's own - see load_dataset.
-        return table, self._file_io(table.io.properties), transaction
+            return location.table
+        with self._creating(identifier):
+            return stage_create(self._catalog, self._to_iceberg_identifier(identifier), schema)
 
     def drop_dataset(self, identifier: str, author: str | None = None) -> None:
         """DROP TABLE: the table leaves the catalog. A purge is NOT requested, so
         its files stay in storage unless the catalog removes them by its own policy."""
-        self._access.require("V1_DELETE_TABLE")
+        self._access.require(DROP_TABLE)
         with self._access.refusals_explained():
             try:
                 self._catalog.drop_table(self._to_iceberg_identifier(identifier))
-            except (NoSuchTableError, NoSuchNamespaceError) as exc:
+            except (NoSuchTable, NoSuchNamespace) as exc:
                 if self.dataset_exists(identifier):
                     raise  # still there: the service refused, and said "not found"
                 raise DatasetNotFound(identifier) from exc
@@ -618,13 +550,12 @@ class IcebergMetastore(Metastore):
 
     def create_collection(self, namespace: str, exists_ok: bool = False, author=None) -> None:
         from opteryx_catalog.exceptions import CollectionAlreadyExists
-        from pyiceberg.exceptions import NamespaceAlreadyExistsError
 
-        self._access.require("V1_CREATE_NAMESPACE")
+        self._access.require(CREATE_NAMESPACE)
         with self._access.refusals_explained():
             try:
                 self._catalog.create_namespace(self._to_iceberg_namespace(namespace))
-            except NamespaceAlreadyExistsError as exc:
+            except NamespaceAlreadyExists as exc:
                 if not self.collection_exists(namespace):
                     raise
                 if not exists_ok:
@@ -634,24 +565,23 @@ class IcebergMetastore(Metastore):
         """DROP SCHEMA: the catalog refuses a namespace that still holds anything."""
         from opteryx_catalog.exceptions import CollectionNotEmpty
         from opteryx_catalog.exceptions import CollectionNotFound
-        from pyiceberg.exceptions import NamespaceNotEmptyError
 
-        self._access.require("V1_DELETE_NAMESPACE")
+        self._access.require(DROP_NAMESPACE)
         with self._access.refusals_explained():
             try:
                 self._catalog.drop_namespace(self._to_iceberg_namespace(namespace))
-            except NamespaceNotEmptyError as exc:
+            except NamespaceNotEmpty as exc:
                 if not self._catalog.list_tables(self._to_iceberg_namespace(namespace)):
                     raise  # no table in it: the service's message says what is
                 raise CollectionNotEmpty(f"Collection is not empty: {namespace}") from exc
-            except NoSuchNamespaceError as exc:
+            except NoSuchNamespace as exc:
                 if self.collection_exists(namespace):
                     raise
                 raise CollectionNotFound(f"Collection not found: {namespace}") from exc
 
     @staticmethod
     def _to_iceberg_identifier(identifier: str) -> tuple:
-        # Opteryx identifiers are "collection.dataset_name"; pyiceberg wants
+        # Opteryx identifiers are "collection.dataset_name"; Iceberg wants
         # a namespace.table tuple - "collection" maps onto "namespace".
         return tuple(identifier.split("."))
 
@@ -662,19 +592,13 @@ class IcebergMetastore(Metastore):
 
 class UnrestrictedIcebergMetastore(IcebergMetastore):
     """IcebergMetastore without `check_tenant_properties`: any catalog type and
-    any pyiceberg property, including ones that load code or present ambient
+    any property, including ones that load code or present ambient
     credentials. ONLY for configuration the deployment's operator writes (a
     self-hosted box's environment, a script, a test) - never for a binding a
-    workspace owner can edit. A REST catalog is still `_GuardedRestCatalog`, and
-    its files may be at any location the reader supports (OpteryxFileIO)."""
+    workspace owner can edit. A REST catalog's
+    server still cannot reconfigure the client, and its files may be at any location the reader supports (AnyLocation)."""
 
-    _file_io = OpteryxFileIO
-    _py_io_impl = PY_IO_IMPL
-
-    @staticmethod
-    def _rest_catalog(workspace: str, properties: dict):
-        # An operator's catalog may be private (a local Lakekeeper, a VPC service).
-        return _GuardedRestCatalog(workspace, **properties)
+    _locations = AnyLocation
 
     def __init__(
         self,

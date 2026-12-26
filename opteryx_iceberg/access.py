@@ -23,35 +23,24 @@ from contextlib import contextmanager
 
 from opteryx.exceptions import PermissionsError
 from opteryx.exceptions import ReadOnlyConnectorError
-from pyiceberg.exceptions import BadRequestError
-from pyiceberg.exceptions import CommitFailedException
-from pyiceberg.exceptions import ForbiddenError
-from pyiceberg.exceptions import NamespaceAlreadyExistsError
-from pyiceberg.exceptions import NamespaceNotEmptyError
-from pyiceberg.exceptions import NoSuchNamespaceError
-from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.exceptions import RESTError
-from pyiceberg.exceptions import TableAlreadyExistsError
-from pyiceberg.exceptions import UnauthorizedError
+
+from opteryx_iceberg.errors import CatalogError
+from opteryx_iceberg.errors import CommitConflict
+from opteryx_iceberg.errors import NoSuchNamespace
+from opteryx_iceberg.errors import NoSuchTable
+from opteryx_iceberg.errors import TableAlreadyExists
 
 READ = "read"
 READ_WRITE = "read_write"
 
 _MESSAGE_LIMIT = 300
 
-# What pyiceberg raises for an answer the catalog gave. NotImplementedError is
-# its 501; it is also what this package raises for what it does not support, so
-# it only counts when it carries an HTTP status.
-_CATALOG_ERRORS = (
-    CommitFailedException,
-    NamespaceAlreadyExistsError,
-    NamespaceNotEmptyError,
-    NoSuchNamespaceError,
-    NoSuchTableError,
-    NotImplementedError,
-    RESTError,
-    TableAlreadyExistsError,
-)
+# The operations a write needs, as a REST service publishes the ones it offers.
+CREATE_NAMESPACE = "POST /v1/{prefix}/namespaces"
+DROP_NAMESPACE = "DELETE /v1/{prefix}/namespaces/{namespace}"
+CREATE_TABLE = "POST /v1/{prefix}/namespaces/{namespace}/tables"
+UPDATE_TABLE = "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}"
+DROP_TABLE = "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"
 
 _UNSUPPORTED = "The service does not offer this operation."
 _ADVICE = {
@@ -77,28 +66,19 @@ def check_access(access: str) -> str:
     return access
 
 
-def http_status(exc: BaseException) -> int | None:
-    """The HTTP status pyiceberg raised `exc` for, None when there was no reply."""
-    return getattr(getattr(exc.__cause__, "response", None), "status_code", None)
-
-
 def is_final(exc: BaseException) -> bool:
     """Whether `exc` says for certain that a commit did NOT land. A 5xx, a request
     timeout or a dropped connection does not: the catalog may have applied it."""
-    status = http_status(exc)
-    if status is not None:
-        return status == 501 or (400 <= status < 500 and status != 408)
+    if isinstance(exc, CatalogError) and exc.status_code is not None:
+        return exc.status_code == 501 or (400 <= exc.status_code < 500 and exc.status_code != 408)
     return isinstance(
         exc,
         (
-            BadRequestError,
-            CommitFailedException,
-            ForbiddenError,
-            NoSuchNamespaceError,
-            NoSuchTableError,
+            CommitConflict,
+            NoSuchNamespace,
+            NoSuchTable,
             NotImplementedError,  # refused by the client, before anything was sent
-            TableAlreadyExistsError,
-            UnauthorizedError,
+            TableAlreadyExists,
         ),
     )
 
@@ -117,27 +97,24 @@ class WriteAccess:
         self.access = check_access(access)
         self._catalog = catalog
 
-    def require(self, *capabilities: str) -> None:
+    def require(self, *operations: str) -> None:
         """Refuse before any work is done: when the workspace is read-only, or when
-        the service publishes the operations it offers and one of `capabilities`
-        (names on pyiceberg's `Capability`) is not among them."""
+        the service publishes the operations it offers and one of `operations` is
+        not among them."""
         if self.access != READ_WRITE:
             raise ReadOnlyConnectorError(
                 f"Workspace `{self.workspace}` is connected to its Iceberg catalog read-only, "
                 f"so nothing was changed. A workspace owner can allow writes with "
                 f"`ALTER WORKSPACE {self.workspace} SET writes TO ON`."
             )
-        from pyiceberg.catalog.rest import Capability
-
-        offered = getattr(self._catalog, "_supported_endpoints", None)
+        offered = None if self._catalog is None else self._catalog.endpoints
         if offered is None:
             return  # not a REST catalog
-        for name in capabilities:
-            endpoint = getattr(Capability, name)
-            if endpoint not in offered:
+        for operation in operations:
+            if operation not in offered:
                 raise WriteRefused(
                     f"The Iceberg catalog for workspace `{self.workspace}` does not offer the "
-                    f"operation this write needs ({endpoint}). Nothing was changed."
+                    f"operation this write needs ({operation}). Nothing was changed."
                 )
 
     @contextmanager
@@ -146,22 +123,14 @@ class WriteAccess:
         refusal passes through as it is."""
         try:
             yield
-        except _CATALOG_ERRORS as exc:
-            status = http_status(exc)
-            if status is None:
-                if isinstance(exc, ForbiddenError):
-                    status = 403
-                elif isinstance(exc, UnauthorizedError):
-                    status = 401
-                else:
-                    raise
-            if not is_final(exc):
+        except CatalogError as exc:
+            if exc.status_code is None or not is_final(exc):
                 raise
             message = (
                 f"The Iceberg catalog for workspace `{self.workspace}` refused this write "
-                f"({status}): {_words(exc)} - Nothing was changed."
+                f"({exc.status_code}): {_words(exc)} - Nothing was changed."
             )
-            advice = _ADVICE.get(status)
+            advice = _ADVICE.get(exc.status_code)
             raise WriteRefused(f"{message} {advice}" if advice else message) from exc
 
 

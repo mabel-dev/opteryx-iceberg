@@ -3,9 +3,9 @@ TABLE ... AS SELECT and TRUNCATE on an Iceberg table.
 
 Every file is written by rugo: data files by its Parquet writer (through
 opteryx_catalog's `open_data_file_writer_at`, with the Iceberg field-ids in
-the Parquet schema), manifests and manifest lists by its Avro writer. pyiceberg
-is only the catalog client: `create_namespace`, `create_table`, and the one
-`commit_table` that adds the snapshot.
+the Parquet schema), manifests and manifest lists by its Avro writer. The catalog
+is asked for `create_namespace`, `create_table`, and the one `commit` that adds
+the snapshot.
 
 An INSERT is a fast append, as the Iceberg spec defines it: one new manifest
 holding the statement's files as ADDED entries, and a manifest list that is
@@ -38,8 +38,15 @@ from typing import Any
 
 from draken.draken_native import DrakenType
 
-from opteryx_iceberg.access import http_status
 from opteryx_iceberg.access import is_final
+from opteryx_iceberg.errors import CommitConflict
+from opteryx_iceberg.errors import NoSuchTable
+from opteryx_iceberg.errors import TableAlreadyExists
+from opteryx_iceberg.metadata import MAIN_BRANCH
+from opteryx_iceberg.metadata import NESTED_TYPES
+from opteryx_iceberg.metadata import Metadata
+from opteryx_iceberg.metadata import Snapshot
+from opteryx_iceberg.metadata import Table
 
 logger = logging.getLogger(__name__)
 
@@ -49,36 +56,24 @@ FORMAT_VERSION = 2
 # the file's schema - what every Iceberg reader matches columns by.
 PARQUET_FIELD_IDS_OPTION = "field_ids"
 
-# Opteryx physical type -> pyiceberg type, for the types this writer maps
-# exactly. Anything else is refused at CREATE TABLE, never written in another
-# form.
-def _iceberg_type(column_type: Any, name: str):
-    from pyiceberg.types import BinaryType
-    from pyiceberg.types import BooleanType
-    from pyiceberg.types import DateType
-    from pyiceberg.types import DecimalType
-    from pyiceberg.types import DoubleType
-    from pyiceberg.types import FloatType
-    from pyiceberg.types import IntegerType
-    from pyiceberg.types import LongType
-    from pyiceberg.types import StringType
-    from pyiceberg.types import TimestampType
-    from pyiceberg.types import UUIDType
-
+# Opteryx physical type -> Iceberg type, as the spec spells it, for the types this
+# writer maps exactly. Anything else is refused at CREATE TABLE, never written in
+# another form.
+def _iceberg_type(column_type: Any, name: str) -> str:
     physical = column_type.physical
     simple = {
-        DrakenType.BOOL: BooleanType,
-        DrakenType.INT32: IntegerType,
-        DrakenType.INT64: LongType,
-        DrakenType.FLOAT32: FloatType,
-        DrakenType.FLOAT64: DoubleType,
-        DrakenType.DATE32: DateType,
-        DrakenType.VARCHAR: StringType,
-        DrakenType.VARBINARY: BinaryType,
-        DrakenType.UUID: UUIDType,
+        DrakenType.BOOL: "boolean",
+        DrakenType.INT32: "int",
+        DrakenType.INT64: "long",
+        DrakenType.FLOAT32: "float",
+        DrakenType.FLOAT64: "double",
+        DrakenType.DATE32: "date",
+        DrakenType.VARCHAR: "string",
+        DrakenType.VARBINARY: "binary",
+        DrakenType.UUID: "uuid",
     }
     if physical in simple:
-        return simple[physical]()
+        return simple[physical]
     if physical == DrakenType.TIMESTAMP64:
         logical = column_type.logical
         if logical.unit.name != "MICROSECONDS" or logical.offset_minutes != 0:
@@ -86,10 +81,10 @@ def _iceberg_type(column_type: Any, name: str):
                 f"Iceberg column {name!r}: only microsecond TIMESTAMP without a time zone "
                 f"is written (got unit {logical.unit.name}, offset {logical.offset_minutes})."
             )
-        return TimestampType()
+        return "timestamp"
     if physical == DrakenType.DECIMAL:
         logical = column_type.logical
-        return DecimalType(logical.precision, logical.scale)
+        return f"decimal({logical.precision}, {logical.scale})"
     raise NotImplementedError(
         f"Iceberg column {name!r}: type {column_type!r} has no exact Iceberg type this "
         "writer maps (BOOLEAN, INTEGER, BIGINT, REAL, DOUBLE, DATE, TIMESTAMP, VARCHAR, "
@@ -97,24 +92,23 @@ def _iceberg_type(column_type: Any, name: str):
     )
 
 
-def iceberg_schema(schema: Any):
-    """The pyiceberg Schema for an engine RelationSchema (columns with .name,
+def iceberg_schema(schema: Any) -> dict:
+    """The Iceberg schema, as JSON, for an engine RelationSchema (columns with .name,
     .column_type, .nullable). Field ids are 1..N in column order; the catalog
     may re-assign them, so callers read the created table's schema back."""
-    from pyiceberg.schema import Schema
-    from pyiceberg.types import NestedField
-
-    return Schema(
-        *[
-            NestedField(
-                field_id=index,
-                name=column.name,
-                field_type=_iceberg_type(column.column_type, column.name),
-                required=not column.nullable,
-            )
+    return {
+        "type": "struct",
+        "schema-id": 0,
+        "fields": [
+            {
+                "id": index,
+                "name": column.name,
+                "type": _iceberg_type(column.column_type, column.name),
+                "required": not column.nullable,
+            }
             for index, column in enumerate(schema.columns, start=1)
-        ]
-    )
+        ],
+    }
 
 
 # ── bounds: the engine's ordinal keys -> Iceberg single-value bytes ──────────
@@ -338,8 +332,7 @@ MANIFEST_FILE_COLUMNS = [field["name"] for field in MANIFEST_FILE_SCHEMA["fields
 
 
 def new_snapshot_id() -> int:
-    """A positive 63-bit id from a random UUID (pyiceberg's own recipe, kept
-    non-negative)."""
+    """A positive 63-bit id from a random UUID."""
     return uuid.uuid4().int & ((1 << 63) - 1)
 
 
@@ -348,11 +341,11 @@ def now_ms() -> int:
 
 
 def table_schema_json(table) -> str:
-    return table.schema().model_dump_json()
+    return json.dumps(table.metadata.schema().json)
 
 
 def partition_spec_json(table) -> str:
-    return json.dumps(json.loads(table.spec().model_dump_json())["fields"])
+    return json.dumps(table.metadata.partition_spec()["fields"])
 
 
 # ── refusals ──────────────────────────────────────────────────────────────────
@@ -363,14 +356,14 @@ _REFUSED_PROPERTIES = ("write.data.path", "write.object-storage.enabled", "write
 
 
 def refuse_unwritable(table) -> None:
-    name = ".".join(table.name())
+    name = table.name
     metadata = table.metadata
     if metadata.format_version != FORMAT_VERSION:
         raise NotImplementedError(
             f"opteryx-iceberg writes format-version {FORMAT_VERSION} tables only; "
             f"{name} is format-version {metadata.format_version}."
         )
-    if not table.spec().is_unpartitioned():
+    if metadata.partition_spec()["fields"]:
         raise NotImplementedError(f"opteryx-iceberg does not write partitioned tables ({name}).")
     present = [key for key in _REFUSED_PROPERTIES if key in metadata.properties]
     file_format = metadata.properties.get("write.format.default", "parquet").lower()
@@ -379,7 +372,7 @@ def refuse_unwritable(table) -> None:
             f"opteryx-iceberg writes Parquet data files at the default location only; {name} "
             f"sets {present or ['write.format.default=' + file_format]}."
         )
-    nested = [f.name for f in table.schema().fields if not f.field_type.is_primitive]
+    nested = [f.name for f in metadata.schema().fields if isinstance(f.field_type, NESTED_TYPES)]
     if nested:
         raise NotImplementedError(f"opteryx-iceberg does not write nested columns ({name}: {nested}).")
 
@@ -405,7 +398,7 @@ def open_data_file_writer(
     from opteryx_iceberg.fileio import IcebergFileIO
 
     refuse_unwritable(table)
-    field_id_by_name = {field.name: field.field_id for field in table.schema().fields}
+    field_id_by_name = {field.name: field.field_id for field in table.metadata.schema().fields}
     options = dict(WRITE_PARQUET_OPTIONS if write_options is None else write_options)
     options[PARQUET_FIELD_IDS_OPTION] = field_id_by_name
     writer = open_data_file_writer_at(
@@ -428,7 +421,7 @@ class _TypeCheckedWriter:
 
     def __init__(self, writer, table):
         self._writer = writer
-        self._name = ".".join(table.name())
+        self._name = table.name
         self._types = _column_types(table)
 
     def __getattr__(self, attribute):
@@ -468,13 +461,13 @@ def _column_types(table) -> dict:
 
     return {
         field.name: parse_column_type(_display_type(field.field_type))
-        for field in table.schema().fields
+        for field in table.metadata.schema().fields
     }
 
 
 def _physical_by_field_id(table) -> dict:
     types = _column_types(table)
-    return {field.field_id: types[field.name].physical for field in table.schema().fields}
+    return {field.field_id: types[field.name].physical for field in table.metadata.schema().fields}
 
 
 def _parent_manifest_files(table, parent, io) -> list[dict]:
@@ -510,12 +503,12 @@ def _live_entries(table, manifests: list[dict], io) -> list[tuple]:
     from opteryx_iceberg.fileio import _ObjectReader
     from opteryx_iceberg.manifests import _reader_schema
 
-    name = ".".join(table.name())
+    name = table.name
     if any(manifest["content"] != 0 for manifest in manifests):
         raise NotImplementedError(
             f"opteryx-iceberg cannot replace the contents of {name}: it has merge-on-read delete files."
         )
-    if any(manifest["partition_spec_id"] != table.spec().spec_id for manifest in manifests):
+    if any(manifest["partition_spec_id"] != table.metadata.default_spec_id for manifest in manifests):
         raise NotImplementedError(
             f"opteryx-iceberg cannot replace the contents of {name}: it holds files written "
             "under an earlier partition spec."
@@ -551,11 +544,8 @@ _ADDED = 1
 _DELETED = 2
 
 
-def _summary(parent, added: list[dict], removed: list[dict], replaces: bool):
+def _summary(parent, added: list[dict], removed: list[dict], replaces: bool) -> dict:
     """`added` / `removed` are the data_file records the snapshot adds / removes."""
-    from pyiceberg.table.snapshots import Operation
-    from pyiceberg.table.snapshots import Summary
-
     def tally(data_files):
         return (
             len(data_files),
@@ -574,7 +564,7 @@ def _summary(parent, added: list[dict], removed: list[dict], replaces: bool):
             "deleted-records": gone_records,
             "removed-files-size": gone_size,
         }
-    previous = parent.summary if parent is not None else None
+    previous = {} if parent is None else parent.summary
     for total, count in (
         ("total-data-files", files),
         ("total-records", records),
@@ -582,12 +572,12 @@ def _summary(parent, added: list[dict], removed: list[dict], replaces: bool):
     ):
         if parent is None or replaces:
             counters[total] = count
-        elif previous is not None and total in previous.additional_properties:
-            counters[total] = int(previous.additional_properties[total]) + count
-    operation = Operation.APPEND
+        elif total in previous:
+            counters[total] = int(previous[total]) + count
+    operation = "append"
     if removed:
-        operation = Operation.OVERWRITE if added else Operation.DELETE
-    return Summary(operation, **{key: str(value) for key, value in counters.items()})
+        operation = "overwrite" if added else "delete"
+    return {"operation": operation, **{key: str(value) for key, value in counters.items()}}
 
 
 def _manifest_rows(table, manifest: bytes, statement: str) -> list[dict]:
@@ -633,9 +623,9 @@ class _StagedSnapshot:
             MANIFEST_ENTRY_SCHEMA,
             {
                 "schema": table_schema_json(table),
-                "schema-id": str(table.schema().schema_id),
+                "schema-id": str(table.metadata.current_schema_id),
                 "partition-spec": partition_spec_json(table),
-                "partition-spec-id": str(table.spec().spec_id),
+                "partition-spec-id": str(table.metadata.default_spec_id),
                 "format-version": str(FORMAT_VERSION),
                 "content": "data",
             },
@@ -653,7 +643,7 @@ class _StagedSnapshot:
         return {
             "manifest_path": path,
             "manifest_length": len(data),
-            "partition_spec_id": table.spec().spec_id,
+            "partition_spec_id": table.metadata.default_spec_id,
             "content": 0,
             "sequence_number": self.sequence_number,
             "min_sequence_number": self.sequence_number,
@@ -669,8 +659,6 @@ class _StagedSnapshot:
         }
 
     def write(self, parent, added: list[dict], removed: list[tuple], carried: list[dict], replaces: bool):
-        from pyiceberg.table.snapshots import Snapshot
-
         manifests = []
         if added or not removed:
             manifests.append(self._write_manifest(_ADDED, [(None, None, row) for row in added]))
@@ -702,20 +690,19 @@ class _StagedSnapshot:
             timestamp_ms=now_ms(),
             manifest_list=list_path,
             summary=_summary(parent, added, [entry[2] for entry in removed], replaces),
-            schema_id=self._table.schema().schema_id,
+            schema_id=self._table.metadata.current_schema_id,
         )
 
-    def updates(self) -> tuple:
-        from pyiceberg.table.refs import SnapshotRefType
-        from pyiceberg.table.update import AddSnapshotUpdate
-        from pyiceberg.table.update import SetSnapshotRefUpdate
-
-        return (
-            AddSnapshotUpdate(snapshot=self.snapshot),
-            SetSnapshotRefUpdate(
-                ref_name="main", type=SnapshotRefType.BRANCH, snapshot_id=self.snapshot_id
-            ),
-        )
+    def updates(self) -> list[dict]:
+        return [
+            {"action": "add-snapshot", "snapshot": self.snapshot.to_json()},
+            {
+                "action": "set-snapshot-ref",
+                "ref-name": MAIN_BRANCH,
+                "type": "branch",
+                "snapshot-id": self.snapshot_id,
+            },
+        ]
 
     def discard(self) -> None:
         """Remove what was written. Never raises: the caller is already raising
@@ -765,16 +752,16 @@ def _publish(table, staged: _StagedSnapshot, data_files: list[str], commit):
             raise
         keep_files(data_files)
         try:
-            current = table.catalog.load_table(table.name())
+            current = table.catalog.load_table(table.identifier)
         except Exception:  # noqa: BLE001 - the commit's own error is the one to report
             current = None
         if current is None or current.metadata.snapshot_by_id(staged.snapshot_id) is None:
             raise
         return current
     try:
-        return table.catalog.load_table(table.name())
+        return table.catalog.load_table(table.identifier)
     except Exception:  # the commit landed: raising would have its files deleted
-        logger.warning("Could not re-read Iceberg table %s after its commit", table.name(), exc_info=True)
+        logger.warning("Could not re-read Iceberg table %s after its commit", table.name, exc_info=True)
         return table
 
 
@@ -782,8 +769,6 @@ def _commit_snapshot(table, io, rows: list[dict], statement: str, replaces: bool
     """One snapshot on `main`: `rows` added to the parent's files, or in place of
     them when `replaces`."""
     from opteryx_catalog.exceptions import SnapshotRaceError
-    from pyiceberg.exceptions import CommitFailedException
-    from pyiceberg.table.update import AssertRefSnapshotId
 
     parent = table.metadata.current_snapshot()
     carried = _parent_manifest_files(table, parent, io)
@@ -799,28 +784,32 @@ def _commit_snapshot(table, io, rows: list[dict], statement: str, replaces: bool
     except BaseException:
         staged.discard()
         raise
-    expected = AssertRefSnapshotId(ref="main", snapshot_id=None if parent is None else parent.snapshot_id)
+    expected = {
+        "type": "assert-ref-snapshot-id",
+        "ref": MAIN_BRANCH,
+        "snapshot-id": None if parent is None else parent.snapshot_id,
+    }
     try:
         return _publish(
             table,
             staged,
             [row["file_path"] for row in rows],
-            lambda: table.catalog.commit_table(table, (expected,), staged.updates()),
+            lambda: table.catalog.commit(table, [expected], staged.updates()),
         )
-    except CommitFailedException as exc:
+    except CommitConflict as exc:
         # A 409 is a lost race only if the branch moved. Otherwise the service
         # refused for a reason of its own, which its message gives.
-        if http_status(exc) is not None and not _branch_moved(table, parent):
+        if exc.status_code is not None and not _branch_moved(table, parent):
             raise
         raise SnapshotRaceError(
-            f"Iceberg table {'.'.join(table.name())} moved on during this {statement}: {exc}"
+            f"Iceberg table {table.name} moved on during this {statement}: {exc}"
         ) from exc
 
 
 def _branch_moved(table, parent) -> bool:
     """Whether `main` is no longer at `parent`; True when that cannot be read."""
     try:
-        current = table.catalog.load_table(table.name()).metadata.current_snapshot()
+        current = table.catalog.load_table(table.identifier).metadata.current_snapshot()
     except Exception:  # noqa: BLE001 - see docstring
         return True
     return (current and current.snapshot_id) != (parent and parent.snapshot_id)
@@ -830,11 +819,9 @@ def table_is_there(catalog, identifier: tuple) -> bool:
     """Whether the catalog holds `identifier`; True when that cannot be read. Asked
     after a refusal that may mean "exists" / "missing", to tell it from one that
     does not."""
-    from pyiceberg.exceptions import NoSuchTableError
-
     try:
         catalog.load_table(identifier)
-    except NoSuchTableError:
+    except NoSuchTable:
         return False
     except Exception:  # noqa: BLE001 - see docstring
         return True
@@ -869,56 +856,76 @@ def truncate_table(table, io):
 
 
 class StagedLocation(str):
-    """Where a staged create puts its table, with the transaction that commits it.
+    """Where a staged create puts its table, with that table.
 
     The engine hands a statement's location back for each later file and for the
     commit. The create must not be staged again then: a catalog may refuse a
     location that already has files (Lakekeeper does)."""
 
-    def __new__(cls, transaction):
-        staged = super().__new__(cls, _location(transaction._table))
-        staged.transaction = transaction
+    def __new__(cls, table: Table):
+        staged = super().__new__(cls, _location(table))
+        staged.table = table
         return staged
 
 
-def stage_create(catalog, identifier: tuple, schema: Any):
-    """The transaction that will create `identifier`. Nothing exists until it
-    commits; the catalog has only said where the table will be."""
-    transaction = catalog.create_table_transaction(
+def stage_create(catalog, identifier: tuple, schema: Any) -> Table:
+    """The table a create of `identifier` will make. Nothing exists until its
+    commit; the catalog has only said where the table will be."""
+    table = catalog.create_table(
         identifier,
-        schema=iceberg_schema(schema),
-        properties={"format-version": str(FORMAT_VERSION)},
+        iceberg_schema(schema),
+        {"format-version": str(FORMAT_VERSION)},
+        stage=True,
     )
-    refuse_unwritable(transaction._table)
-    return transaction
+    refuse_unwritable(table)
+    return table
 
 
-def create_with_files(transaction, io, manifest: bytes):
+def _create_updates(metadata: Metadata) -> list[dict]:
+    """The updates that make a staged table: everything the catalog staged, put
+    back to it. -1 is the protocol's "the one just added". CREATE TABLE here makes
+    unpartitioned, unsorted tables only."""
+    return [
+        {"action": "assign-uuid", "uuid": metadata.json["table-uuid"]},
+        {"action": "upgrade-format-version", "format-version": metadata.format_version},
+        {"action": "add-schema", "schema": metadata.schema().json},
+        {"action": "set-current-schema", "schema-id": -1},
+        {"action": "add-spec", "spec": {"spec-id": 0, "fields": []}},
+        {"action": "set-default-spec", "spec-id": -1},
+        {"action": "add-sort-order", "sort-order": {"order-id": 0, "fields": []}},
+        {"action": "set-default-sort-order", "sort-order-id": -1},
+        {"action": "set-location", "location": metadata.location},
+        {"action": "set-properties", "updates": metadata.properties},
+    ]
+
+
+def create_with_files(table: Table, io, manifest: bytes) -> Table:
     """Commit a staged create with the engine's written files as the table's
     first snapshot, in one catalog commit; returns the created table."""
     from opteryx_catalog.exceptions import DatasetAlreadyExists
-    from pyiceberg.exceptions import CommitFailedException
-    from pyiceberg.exceptions import TableAlreadyExistsError
 
-    table = transaction._table
     rows = _manifest_rows(table, manifest, "CREATE TABLE AS")
     physical = _physical_by_field_id(table)
     staged = _StagedSnapshot(table, io)
+    updates = _create_updates(table.metadata)
     try:
         if rows:
             staged.write(None, [data_file_json(row, physical) for row in rows], [], [], False)
-            transaction._apply(staged.updates())
+            updates += staged.updates()
     except BaseException:
         staged.discard()
         raise
     try:
         return _publish(
-            table, staged, [row["file_path"] for row in rows], transaction.commit_transaction
+            table,
+            staged,
+            [row["file_path"] for row in rows],
+            lambda: table.catalog.commit(table, [{"type": "assert-create"}], updates),
         )
-    except (CommitFailedException, TableAlreadyExistsError) as exc:
-        if http_status(exc) is not None and not table_is_there(table.catalog, table.name()):
+    except (CommitConflict, TableAlreadyExists) as exc:
+        if exc.status_code is not None and not table_is_there(table.catalog, table.identifier):
             raise
-        raise DatasetAlreadyExists(f"Dataset already exists: {'.'.join(table.name())}") from exc
+        raise DatasetAlreadyExists(f"Dataset already exists: {table.name}") from exc
 
 
 # Manifest-list column -> DrakenType of its plain column; None = JSON text

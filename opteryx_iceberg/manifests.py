@@ -1,7 +1,7 @@
 """A snapshot's live data files, read from Iceberg's manifest list and manifests
 with rugo's Avro reader - in place of pyiceberg's `table.scan().plan_files()`.
 
-pyiceberg is still the catalog client (metadata.json, snapshots, schemas); only
+The catalog client supplies the table's metadata (snapshots, schemas); only
 the Avro side of planning moves here (opteryx-core docs/AVRO_READER_DESIGN.md §9,
 D4 "Python in the backend for starters"). The decisions are pyiceberg's local
 `plan_files()` with no row filter, made the same way:
@@ -287,8 +287,8 @@ def _data_file_format(identifier: str, file_path: str, file_format: str | None) 
 def plan_data_files(
     io: Any, snapshot: Any, identifier: str, ordinal_types: dict
 ) -> list[ManifestDataFile]:
-    """The live data files of `snapshot` (a pyiceberg Snapshot), read through `io`
-    (the table's pyiceberg FileIO). `ordinal_types` maps a field id to the
+    """The live data files of `snapshot` (an `opteryx_iceberg.metadata.Snapshot`), read
+    through `io` (the table's FileIO). `ordinal_types` maps a field id to the
     DrakenType its column is bound to; bounds of other field ids are None.
     Raises NotImplementedError when delete files apply - see the module
     docstring."""

@@ -15,7 +15,7 @@ Every test runs against both of the stack's warehouses:
            a signer and `py-io-impl: pyiceberg.io.fsspec.FsspecFileIO`.
            pyiceberg lets that override the catalog's own `py-io-impl`, so
            `table.io` is FsspecFileIO; opteryx-iceberg must read manifests
-           through OpteryxFileIO regardless (IcebergMetastore.load_dataset).
+           through opteryx-core regardless (IcebergMetastore.load_dataset).
 
 Skips without the stack, fails without it under LAKEKEEPER_REQUIRED - see
 tests/_lakekeeper.py.

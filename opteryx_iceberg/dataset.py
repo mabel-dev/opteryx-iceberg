@@ -1,4 +1,4 @@
-"""IcebergDataset: wraps a pyiceberg.table.Table as an opteryx_catalog Dataset.
+"""IcebergDataset: an Iceberg table as an opteryx_catalog Dataset.
 
 Reads (Tier 1), and the write calls of INSERT, CREATE OR REPLACE TABLE ... AS
 SELECT and TRUNCATE (Tier 2): `open_data_file_writer`, `add_files`,
@@ -20,26 +20,17 @@ from opteryx_catalog.catalog.dataset import RelationSchema
 from opteryx_catalog.catalog.dataset import SchemaColumn
 from opteryx_catalog.catalog.metastore import Dataset
 from opteryx_catalog.exceptions import SnapshotMissingError
-from pyiceberg.types import BinaryType
-from pyiceberg.types import BooleanType
-from pyiceberg.types import DateType
-from pyiceberg.types import DecimalType
-from pyiceberg.types import DoubleType
-from pyiceberg.types import FixedType
-from pyiceberg.types import FloatType
-from pyiceberg.types import IntegerType
-from pyiceberg.types import ListType
-from pyiceberg.types import LongType
-from pyiceberg.types import MapType
-from pyiceberg.types import StringType
-from pyiceberg.types import StructType
-from pyiceberg.types import TimeType
-from pyiceberg.types import TimestampType
-from pyiceberg.types import TimestamptzType
-from pyiceberg.types import UUIDType
 
+from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.manifests import plan_data_files
+from opteryx_iceberg.metadata import NESTED_TYPES
+from opteryx_iceberg.metadata import DecimalType
+from opteryx_iceberg.metadata import FixedType
+from opteryx_iceberg.metadata import ListType
+from opteryx_iceberg.metadata import MapType
+from opteryx_iceberg.metadata import PrimitiveType
+from opteryx_iceberg.metadata import StructType
 
 # Iceberg primitive -> Opteryx display type string, the vocabulary
 # opteryx.types.logical_type.try_parse_column_type accepts (see
@@ -56,27 +47,27 @@ from opteryx_iceberg.manifests import plan_data_files
 # unstable number of rows with no error. Map each Iceberg type to the Opteryx
 # type of the SAME physical width and let the engine widen if it wants to.
 _PRIMITIVE_TYPES = {
-    BooleanType: "BOOLEAN",
-    IntegerType: "INT32",
-    LongType: "INT64",
-    FloatType: "FLOAT32",
-    DoubleType: "FLOAT64",
-    DateType: "DATE",
-    TimestampType: "TIMESTAMP",
-    TimestamptzType: "TIMESTAMP",
-    StringType: "VARCHAR",
+    "boolean": "BOOLEAN",
+    "int": "INT32",
+    "long": "INT64",
+    "float": "FLOAT32",
+    "double": "FLOAT64",
+    "date": "DATE",
+    "timestamp": "TIMESTAMP",
+    "timestamptz": "TIMESTAMP",
+    "string": "VARCHAR",
     # A real type, not text (opteryx-core docs/UUID_TYPE_DESIGN.md): 16 bytes, one meaning in
     # every format. It was VARCHAR before the type existed, which made a table with a uuid
     # column unreadable - the Parquet scan refused a fixed_len_byte_array under a varchar plan.
-    UUIDType: "UUID",
+    "uuid": "UUID",
     # Microseconds since midnight. Parquet is canon: the engine reads a TIME column, and every other
     # format's, as INT64 microseconds, so `time` surfaces as that integer in Parquet, Avro and ORC alike.
-    TimeType: "TIME",
+    "time": "TIME",
     # Unannotated parquet BYTE_ARRAY (e.g. the canonical ClickBench hits.parquet
     # text columns). VARBINARY is what core's parquet reader types the same
     # column as when it reads the file directly, so a query means the same thing
     # against the Iceberg table as against the file. Bounds are the raw bytes.
-    BinaryType: "VARBINARY",
+    "binary": "VARBINARY",
 }
 
 
@@ -84,12 +75,12 @@ _PRIMITIVE_TYPES = {
 # types the same column (READ_PARQUET binds array<int32> as ARRAY<INT64>, array<float32> as
 # ARRAY<FLOAT64>). Any other list of scalars is refused rather than guessed at.
 _ARRAY_ELEMENTS = {
-    BooleanType: "BOOLEAN",
-    IntegerType: "INT64",
-    LongType: "INT64",
-    FloatType: "FLOAT64",
-    DoubleType: "FLOAT64",
-    StringType: "VARCHAR",
+    "boolean": "BOOLEAN",
+    "int": "INT64",
+    "long": "INT64",
+    "float": "FLOAT64",
+    "double": "FLOAT64",
+    "string": "VARCHAR",
 }
 
 
@@ -116,29 +107,39 @@ def _nested_display_type(field_type: Any) -> str:
     if isinstance(bottom, (StructType, MapType)):
         _check_nested(bottom)
         return "NVARCHAR"
-    for scalar, display in _ARRAY_ELEMENTS.items():
-        if isinstance(bottom, scalar):
-            if depth == 1:
-                return f"ARRAY<{display}>"
-            raise NotImplementedError(
-                f"opteryx-iceberg does not support a list of lists of {bottom!r} yet: the engine's own "
-                "Parquet reader declares a nested ARRAY one level short"
-            )
-    raise NotImplementedError(f"opteryx-iceberg does not support a list of {bottom!r} yet")
+    if isinstance(bottom, PrimitiveType) and bottom.name in _ARRAY_ELEMENTS:
+        if depth == 1:
+            return f"ARRAY<{_ARRAY_ELEMENTS[bottom.name]}>"
+        raise NotImplementedError(
+            f"opteryx-iceberg does not support a list of lists of {bottom} yet: the engine's own "
+            "Parquet reader declares a nested ARRAY one level short"
+        )
+    raise NotImplementedError(f"opteryx-iceberg does not support a list of {bottom} yet")
+
+
+def _check_default(field: Any) -> None:
+    """Refuse a column that gives older rows a value: the scan reads a column its file does not
+    hold as NULL, which would be a wrong answer."""
+    if field.initial_default is not None:
+        raise NotImplementedError(
+            f"opteryx-iceberg does not support a column added with a default value yet "
+            f"({field.name!r}): rows written before it was added would read as NULL"
+        )
 
 
 def _check_nested(field_type: Any) -> None:
     """Refuse, naming it, a nested type the JSON rendering cannot hold: a map whose keys are not strings
     (a JSON object's keys are strings)."""
     if isinstance(field_type, MapType):
-        if not isinstance(field_type.key_type, StringType):
+        if field_type.key_type != PrimitiveType("string"):
             raise NotImplementedError(
-                f"opteryx-iceberg does not support a map with {field_type.key_type!r} keys: a JSON "
+                f"opteryx-iceberg does not support a map with {field_type.key_type} keys: a JSON "
                 "object's keys are strings"
             )
         _check_nested(field_type.value_type)
     elif isinstance(field_type, StructType):
         for field in field_type.fields:
+            _check_default(field)
             _check_nested(field.field_type)
     elif isinstance(field_type, ListType):
         _check_nested(field_type.element_type)
@@ -174,7 +175,7 @@ class IcebergSchemaColumn(SchemaColumn):
 
 
 def _display_type(field_type: Any) -> str:
-    if isinstance(field_type, (StructType, MapType, ListType)):
+    if isinstance(field_type, NESTED_TYPES):
         return _nested_display_type(field_type)
     if isinstance(field_type, DecimalType):
         return f"DECIMAL({field_type.precision}, {field_type.scale})"
@@ -183,12 +184,11 @@ def _display_type(field_type: Any) -> str:
         # reader checks every value against it; a Parquet fixed_len_byte_array that is neither a
         # decimal nor a uuid is still refused by core's Parquet reader (loudly).
         return "VARBINARY"
-    for iceberg_type, display in _PRIMITIVE_TYPES.items():
-        if isinstance(field_type, iceberg_type):
-            return display
+    if field_type.name in _PRIMITIVE_TYPES:
+        return _PRIMITIVE_TYPES[field_type.name]
     raise NotImplementedError(
         f"opteryx-iceberg (Tier 1, read-only) does not support Iceberg type "
-        f"{field_type!r} - nested/complex types are out of scope."
+        f"{field_type} - nested/complex types are out of scope."
     )
 
 
@@ -198,7 +198,7 @@ def _display_type(field_type: Any) -> str:
 # opteryx-core normalizes a commit history through
 # `opteryx.models.snapshot_history.normalize_snapshot`, which reads its fields
 # off the snapshot BY ATTRIBUTE - it was written against opteryx_catalog's own
-# `Snapshot` dataclass and takes it straight in. A pyiceberg `Snapshot` is not
+# `Snapshot` dataclass and takes it straight in. An Iceberg snapshot is not
 # that shape: it has snapshot_id/parent_snapshot_id/sequence_number/
 # timestamp_ms/schema_id, and no `operation_type`, `author`, `user_created` or
 # `commit_message` at all - so handing one over raises AttributeError and the
@@ -206,7 +206,7 @@ def _display_type(field_type: Any) -> str:
 #
 # The adaptation belongs HERE, for the same reason `scan` builds
 # opteryx_catalog's `Datafile` rather than teaching opteryx-core about
-# pyiceberg: the Dataset boundary is where a backend meets the engine's
+# Iceberg: the Dataset boundary is where a backend meets the engine's
 # vocabulary. normalize_snapshot's own docstring says the connector normalizes
 # "so a second connector with a commit log answers the same statement by
 # producing the same dicts" - this is that.
@@ -257,9 +257,9 @@ def _summary_int(value: Any) -> int | None:
 
 
 class IcebergSnapshot:
-    """One pyiceberg snapshot in the shape opteryx-core reads snapshots in.
+    """One Iceberg snapshot in the shape opteryx-core reads snapshots in.
 
-    Carries the pyiceberg snapshot's own identity fields through unchanged and
+    Carries the snapshot's own identity fields through unchanged and
     supplies the four opteryx fields Iceberg has no equivalent for as None.
     `summary` is a plain dict keyed the way opteryx spells the counters, so
     `normalize_snapshot`'s `summary.get(...)` lookups land.
@@ -296,11 +296,8 @@ class IcebergSnapshot:
         self.schema_id = None if snapshot.schema_id is None else str(snapshot.schema_id)
 
         summary = snapshot.summary
-        # `Summary.operation` is an `Operation` enum; the column is VARCHAR.
-        # `.value` gives the spec's lowercase name ("append", "overwrite", ...)
-        # rather than "Operation.APPEND".
-        operation = getattr(summary, "operation", None)
-        self.operation_type = getattr(operation, "value", operation)
+        # the spec's lowercase name ("append", "overwrite", ...)
+        self.operation_type = summary.get("operation")
 
         # No Iceberg equivalent - see the module comment above.
         self.author = None
@@ -308,7 +305,7 @@ class IcebergSnapshot:
         self.commit_message = None
 
         self.summary = {
-            column: _summary_int(summary.get(key) if summary is not None else None)
+            column: _summary_int(summary.get(key))
             for column, key in _SUMMARY_KEY_MAP.items()
         }
 
@@ -325,10 +322,9 @@ class IcebergDataset(Dataset):
 
     def __init__(self, identifier: str, table, io, access: WriteAccess | None = None):
         """`io` is the FileIO manifests are read through - always the
-        metastore's OpteryxFileIO / TenantFileIO, never `table.io` (see
-        IcebergMetastore.load_dataset). Its `policy` also decides which data
-        files may be handed to opteryx-core. `access` decides whether the table
-        may be written; without one it may not."""
+        metastore's own (see IcebergMetastore.load_dataset). Its `policy` also
+        decides which data files may be handed to opteryx-core. `access` decides
+        whether the table may be written; without one it may not."""
         self.identifier = identifier
         self._table = table
         self._io = io
@@ -341,10 +337,10 @@ class IcebergDataset(Dataset):
     def snapshots(self) -> Iterable[Any]:
         """The full commit history, as IcebergSnapshot (see that class).
 
-        Order is pyiceberg's; opteryx-core sorts newest-first itself, so this
+        Order is the catalog's; opteryx-core sorts newest-first itself, so this
         deliberately does not.
         """
-        return [IcebergSnapshot(snap) for snap in self._table.snapshots()]
+        return [IcebergSnapshot(snap) for snap in self._table.metadata.snapshots()]
 
     def snapshot(self, snapshot_id: int | None = None) -> Any | None:
         """One snapshot by id, or the current one. Also IcebergSnapshot.
@@ -354,12 +350,10 @@ class IcebergDataset(Dataset):
         type rather than two.
         """
         if snapshot_id is None:
-            current = self._table.current_snapshot()
-            return None if current is None else IcebergSnapshot(current)
-        for snap in self._table.snapshots():
-            if snap.snapshot_id == snapshot_id:
-                return IcebergSnapshot(snap)
-        return None
+            snapshot = self._table.metadata.current_snapshot()
+        else:
+            snapshot = self._table.metadata.snapshot_by_id(snapshot_id)
+        return None if snapshot is None else IcebergSnapshot(snapshot)
 
     def previous_user_snapshot(self) -> IcebergSnapshot | None:
         """The snapshot `VERSION AS OF PREVIOUS` and the `previous` tag name.
@@ -395,7 +389,7 @@ class IcebergDataset(Dataset):
         exist yet. `SELECT *` at a pre-`ADD COLUMN` snapshot listed the added
         column, with no error and no way for the caller to tell.
 
-        Iceberg keeps every schema the table has had (`Table.schemas()`, keyed
+        Iceberg keeps every schema the table has had (`Metadata.schemas`, keyed
         by id) and every snapshot records the id it was written under, so the
         right schema is a lookup. An id that is not in that map falls back to
         the current schema: a snapshot naming a schema the table no longer
@@ -411,9 +405,11 @@ class IcebergDataset(Dataset):
             except (TypeError, ValueError):
                 wanted = None
             if wanted is not None:
-                iceberg_schema = self._table.schemas().get(wanted)
+                iceberg_schema = self._table.metadata.schemas.get(wanted)
         if iceberg_schema is None:
-            iceberg_schema = self._table.schema()
+            iceberg_schema = self._table.metadata.schema()
+        for field in iceberg_schema.fields:
+            _check_default(field)
         columns = [
             IcebergSchemaColumn(
                 name=field.name,
@@ -421,7 +417,7 @@ class IcebergDataset(Dataset):
                 nullable=not field.required,
                 id=field.field_id,
                 nested=_nested_tree(field.field_id, field.name, field.field_type)
-                if isinstance(field.field_type, (StructType, ListType, MapType))
+                if isinstance(field.field_type, NESTED_TYPES)
                 else None,
             )
             for field in iceberg_schema.fields
@@ -452,7 +448,7 @@ class IcebergDataset(Dataset):
         sizes, and per field id the ordinal min/max bound and null count.
 
         The snapshot's manifest list and manifests are read with rugo's Avro
-        reader (`opteryx_iceberg.manifests`), not pyiceberg's `plan_files()`."""
+        reader (`opteryx_iceberg.manifests`)."""
         metadata = self._table.metadata
         snapshot = (
             metadata.current_snapshot()
@@ -461,14 +457,14 @@ class IcebergDataset(Dataset):
         )
         if snapshot is None:
             return
-        iceberg_schema = self._table.schema()
+        iceberg_schema = metadata.schema()
         # A column widened since (int -> long, float -> double) keeps the narrower
         # bounds in files written before the change, which the decoder refuses at
         # the current width - so such a column has no bounds. No pruning on it,
         # never a failed read.
         past_types = [
             {field.field_id: field.field_type for field in schema.fields}
-            for schema in self._table.schemas().values()
+            for schema in metadata.schemas.values()
         ]
         ordinal_types = {}
         for field in iceberg_schema.fields:
@@ -516,7 +512,7 @@ class IcebergDataset(Dataset):
         rugo with the table's Iceberg field-ids in its schema (opteryx_iceberg.writes)."""
         from opteryx_iceberg.writes import open_data_file_writer
 
-        self._access.require("V1_UPDATE_TABLE")
+        self._access.require(UPDATE_TABLE)
         return open_data_file_writer(
             self._table,
             self._io,
@@ -553,7 +549,7 @@ class IcebergDataset(Dataset):
             )
         if index_files:
             raise NotImplementedError("opteryx-iceberg tables carry no vector index files.")
-        self._access.require("V1_UPDATE_TABLE")
+        self._access.require(UPDATE_TABLE)
         with self._access.refusals_explained():
             self._table = append_files(self._table, self._io, manifest)
 
@@ -579,7 +575,7 @@ class IcebergDataset(Dataset):
                 "opteryx-iceberg truncate_and_add_files takes the engine's `manifest` only - "
                 "not `files` or `entries`."
             )
-        self._access.require("V1_UPDATE_TABLE")
+        self._access.require(UPDATE_TABLE)
         with self._access.refusals_explained():
             self._table = replace_files(self._table, self._io, manifest)
 
@@ -593,7 +589,7 @@ class IcebergDataset(Dataset):
             raise NotImplementedError(
                 "opteryx-iceberg truncate always commits: pass commit_truncation=True."
             )
-        self._access.require("V1_UPDATE_TABLE")
+        self._access.require(UPDATE_TABLE)
         with self._access.refusals_explained():
             self._table = truncate_table(self._table, self._io)
 
@@ -612,7 +608,7 @@ def _reader_path(file_path: str) -> str:
     untouched.
 
     The path component is percent-decoded, since that is what a URI's path is:
-    a warehouse directory containing a space is written as "%20" by pyiceberg
+    a warehouse directory containing a space is written as "%20" by its writer
     and must reach the reader as a space. A "file://host/path" authority other
     than "localhost" is a remote share this reader cannot open, so it is left
     alone rather than silently reinterpreted as a local path.
@@ -632,19 +628,19 @@ def _column_type(field_type: Any) -> Any:
     (opteryx-core src/cpp/planner/iceberg_bounds.hpp)."""
     from opteryx.types.logical_type import try_parse_column_type
 
-    if isinstance(field_type, (UUIDType, TimeType, FixedType)):
+    if isinstance(field_type, (*NESTED_TYPES, FixedType)):
+        return None
+    if isinstance(field_type, PrimitiveType) and (
+        field_type.name in ("uuid", "time") or field_type.name not in _PRIMITIVE_TYPES
+    ):
         # No ordinal key for these (UUID: opteryx-core UUID design U14 - no min/max pruning yet;
         # time and fixed: not mapped to an ordinal here): no bound. No statistics is slower,
         # never wrong.
         return None
-    for iceberg_type in (*_PRIMITIVE_TYPES, DecimalType):
-        if isinstance(field_type, iceberg_type):
-            column_type = try_parse_column_type(_display_type(field_type))
-            if column_type.physical == DrakenType.DECIMAL128:
-                # A decimal wider than 18 digits: draken has no ordinal key for
-                # DECIMAL128, so its bounds are left out rather than failing the
-                # scan - no pruning on the column, never a wrong answer.
-                return None
-            return column_type
-    return None
-
+    column_type = try_parse_column_type(_display_type(field_type))
+    if column_type.physical == DrakenType.DECIMAL128:
+        # A decimal wider than 18 digits: draken has no ordinal key for
+        # DECIMAL128, so its bounds are left out rather than failing the
+        # scan - no pruning on the column, never a wrong answer.
+        return None
+    return column_type

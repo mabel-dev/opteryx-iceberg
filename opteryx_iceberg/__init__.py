@@ -1,7 +1,7 @@
 """Read-only Apache Iceberg backend for opteryx-catalog (Tier 1).
 
-Lets a workspace be registered against an external Iceberg catalog (REST,
-SQL, Hive, Glue - whatever pyiceberg's own loader supports) instead of the
+Lets a workspace be registered against an external Iceberg catalog (REST; or
+SQL, Hive and Glue through pyiceberg, an optional install) instead of the
 native Firestore+GCS backend, via the existing
 `opteryx.connectors.register_workspace(prefix, OpteryxConnector,
 catalog=IcebergMetastore, workspace=..., **properties)` seam. Optional add-on,

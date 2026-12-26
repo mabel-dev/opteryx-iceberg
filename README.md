@@ -1,14 +1,16 @@
 # opteryx-iceberg
 
-Read-only Apache Iceberg `Metastore`/`FileIO` backend for [opteryx-catalog](https://github.com/mabel-dev/opteryx-catalog), letting an Opteryx workspace query tables from an external Iceberg catalog (REST, SQL, Hive, Glue - whatever [pyiceberg](https://py.iceberg.apache.org/)'s own catalog loader supports) side by side with native Firestore/GCS-backed tables.
+Read-only Apache Iceberg `Metastore`/`FileIO` backend for [opteryx-catalog](https://github.com/mabel-dev/opteryx-catalog), letting an Opteryx workspace query tables from an external Iceberg catalog (REST; or SQL, Hive and Glue through [pyiceberg](https://py.iceberg.apache.org/)) side by side with native Firestore/GCS-backed tables.
 
 Tier 1 is reads. Tier 2 is writes: `CREATE`/`DROP SCHEMA`, `CREATE TABLE [AS SELECT]`, `INSERT INTO ... SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT`, `TRUNCATE` and `DROP TABLE` (see [Writing](#writing)). Serving Opteryx's own catalog as an Iceberg REST endpoint (Tier 3) is separate, later work.
 
-Kept as its own package - not merged into `opteryx-catalog` or `opteryx-core` - because it depends on `pyiceberg`, which pulls in `pydantic`. Both of those repos are deliberately free of that dependency chain; Iceberg support is optional, the same way `opteryx-access` is.
+Kept as its own package - not merged into `opteryx-catalog` or `opteryx-core` - because Iceberg support is optional, the same way `opteryx-access` is.
 
-Iceberg metadata files (manifest lists, manifests, `metadata.json`) are read through opteryx-core's own storage clients (`opteryx_iceberg.fileio.OpteryxFileIO`, installed as the catalog's `py-io-impl`), not pyiceberg's `PyArrowFileIO`: one GET per file with no preceding HEAD, over the engine's warm connections, and no `pyarrow` at runtime. Credentials and the S3 endpoint therefore come from opteryx-core's configuration; a catalog whose properties name a different S3 endpoint or access key, or vend a GCS token, is refused rather than silently read under another identity. This holds whatever FileIO the catalog serves: a REST catalog may serve its own `py-io-impl` in a table load (Lakekeeper's default serves `FsspecFileIO`), and pyiceberg lets that replace the catalog's, so manifests are read through an `OpteryxFileIO` built per table rather than through pyiceberg's `table.io`. A `py-io-impl` passed to `IcebergMetastore` is refused for the same reason.
+REST catalogs use this package's own client (`opteryx_iceberg.rest`) and need nothing more. SQL, Hive and Glue catalogs go through `pyiceberg`, which is an optional install: `pip install 'opteryx-iceberg[pyiceberg]'`. Opening one without it raises an error saying so. Signing REST requests for AWS (`rest.sigv4-enabled`) needs `botocore`, which `opteryx-iceberg[s3]` includes.
 
-Manifest lists and manifests are decoded by rugo's native Avro reader (bundled in opteryx-core), not pyiceberg: `opteryx_iceberg.manifests` replaces `table.scan().plan_files()`, making the same decisions pyiceberg's local planner makes with no row filter (live entries, sequence-number inheritance, delete-file matching), and is tested against it. pyiceberg remains the catalog client - `metadata.json`, snapshots and schemas. Planning is always local: a REST catalog configured for server-side scan planning is not asked for a plan.
+Iceberg manifest lists and manifests are read through opteryx-core's own storage clients (`opteryx_iceberg.fileio.IcebergFileIO`), not pyiceberg's `PyArrowFileIO`: one GET per file with no preceding HEAD, over the engine's warm connections, and no `pyarrow` at runtime. Credentials and the S3 endpoint therefore come from opteryx-core's configuration; a catalog whose properties name a different S3 endpoint or access key, or vend a GCS token, is refused rather than silently read under another identity. This holds whatever FileIO the catalog serves: a REST catalog may name a `py-io-impl` in a table load (Lakekeeper's default names `FsspecFileIO`), which is ignored. A `py-io-impl` passed to `IcebergMetastore` is refused for the same reason. A REST catalog serves the table's metadata in its answer; for the other catalog types pyiceberg reads `metadata.json`, through the same storage clients (`opteryx_iceberg.pyiceberg_catalog.OpteryxFileIO`).
+
+Manifest lists and manifests are decoded by rugo's native Avro reader (bundled in opteryx-core), not pyiceberg: `opteryx_iceberg.manifests` replaces `table.scan().plan_files()`, making the same decisions pyiceberg's local planner makes with no row filter (live entries, sequence-number inheritance, delete-file matching), and is tested against it. Table metadata - snapshots, schemas, partition specs - is parsed by `opteryx_iceberg.metadata`. Planning is always local: a REST catalog configured for server-side scan planning is not asked for a plan.
 
 ## Usage
 
@@ -33,20 +35,21 @@ Do **not** pass `workspace=` yourself — `OpteryxConnector` injects it automati
 
 Native (Firestore/GCS-backed) workspaces are entirely unaffected - this only applies to workspaces explicitly registered with `catalog=IcebergMetastore`.
 
-**Catalog properties are an allow-list.** `IcebergMetastore` is for configuration a *tenant* supplies (a workspace's catalog binding), so it accepts only `catalog_type="rest"` and the properties `uri` (https), `warehouse`, `token`, `credential`, `scope`, `oauth2-server-uri` (https), `header.X-Iceberg-Access-Delegation`, `header.x-goog-user-project`, and `auth={"type": "google", "google": {"scopes": [...]}}` with a `uri` under `https://biglake.googleapis.com/`. Anything else raises `ValueError` before pyiceberg sees it: pyiceberg imports and calls the class an `auth.impl` or `py-*-impl` names, and its Google auth manager sends the process's own token to whatever `uri` says. `check_tenant_properties(catalog_type, properties)` is the same check, for a binding writer to refuse a config before storing it. A REST catalog's server cannot widen this either: a `/v1/config` response that changes `uri`, `auth`, `ssl`, the token/credential/OAuth keys, or any `header.*`, `rest.*`, `client.*` or `py-*` key is refused, and a table's FileIO is always the metastore's own (`TenantFileIO` here, `OpteryxFileIO` for the operator class) whatever `py-io-impl` the table's properties or load-table config name.
+**Catalog properties are an allow-list.** `IcebergMetastore` is for configuration a *tenant* supplies (a workspace's catalog binding), so it accepts only `catalog_type="rest"` and the properties `uri` (https), `warehouse`, `token`, `credential`, `scope`, `oauth2-server-uri` (https), `header.X-Iceberg-Access-Delegation`, `header.x-goog-user-project`, and `auth={"type": "google", "google": {"scopes": [...]}}` with a `uri` under `https://biglake.googleapis.com/`. Anything else raises `ValueError` before anything is sent: Google sign-in presents the process's own token to whatever `uri` says, and pyiceberg would import and call the class an `auth.impl` or `py-*-impl` names. `check_tenant_properties(catalog_type, properties)` is the same check, for a binding writer to refuse a config before storing it. A REST catalog's server cannot widen this either: a `/v1/config` response that changes `uri`, `auth`, `ssl`, the token/credential/OAuth keys, or any `header.*`, `rest.*`, `client.*` or `py-*` key is refused, and a table's FileIO is always the metastore's own (`TenantFileIO` here, `OpteryxFileIO` for the operator class) whatever `py-io-impl` the table's properties or load-table config name.
 
 **Locations are restricted too.** Every Iceberg file - metadata, manifests, and the data files opteryx-core scans - is opened with Opteryx's own identity, so a tenant's catalog could otherwise name the worker's local disk, or another workspace's data in a bucket Opteryx owns, and have it read for them. `IcebergMetastore` reads, writes and hands the engine only `gs://` and `s3://` objects whose bucket is a canonical name (lowercase; no percent-escapes, ports or userinfo) and is not one the deployment reserves. Anything else raises `PermissionError` before storage is touched. The reserved buckets are **required** configuration for a tenant catalog to be read at all - `OPTERYX_ICEBERG_RESERVED_BUCKETS`, a comma-separated list of `gs://<bucket>` / `s3://<bucket>` naming every bucket Opteryx's identity can read that is not a customer's lake (its native catalog's data, query results, scratch). Unset, every tenant read raises `RuntimeError` rather than protecting nothing. This is a stopgap: a customer bucket granted to Opteryx's shared identity stays reachable from any tenant's catalog until each workspace reads under an identity of its own. `UnrestrictedIcebergMetastore` keeps every location the reader supports, local paths included.
 
-**So are the addresses it connects to.** A tenant's REST catalog would otherwise make the worker an HTTP client inside Opteryx's network. pyiceberg's REST session follows a redirect wherever it points (https to http included), resolves the name again for each connection, and quotes an unparseable response body in its error. `IcebergMetastore` builds its REST catalog with every session hardened (`opteryx_iceberg.egress`), from the first request on, including the `oauth2-server-uri` token request that pyiceberg makes while it builds a session:
+**So are the addresses it connects to.** A tenant's REST catalog would otherwise make the worker an HTTP client inside Opteryx's network. A plain HTTP session follows a redirect wherever it points (https to http included) and resolves the name again for each connection. `IcebergMetastore` hardens its REST client's one session (`opteryx_iceberg.egress`) before the first request, which may be the `oauth2-server-uri` token request:
 - each connection goes only to an address that is public (`ipaddress.is_global`, not multicast), and every address the name resolves to must be public;
 - it connects to exactly the address that was checked, with no second lookup to rebind, while TLS still verifies the certificate against the hostname;
 - a redirect is refused, never followed;
 - plain http is refused;
-- the process's proxy and CA environment (`HTTPS_PROXY`, `REQUESTS_CA_BUNDLE`, ...) is ignored.
+- the process's proxy and CA environment (`HTTPS_PROXY`, `REQUESTS_CA_BUNDLE`, ...) is ignored;
+- an answer that is not an Iceberg or OAuth error is reported by its status, not quoted.
 
 `UnrestrictedIcebergMetastore` is not hardened: an operator's catalog may legitimately be a local or VPC service.
 
-`UnrestrictedIcebergMetastore` takes any catalog type (`sql`, `hive`, `glue`, ...) and any pyiceberg property, passed through as given, and is only for configuration the deployment's *operator* writes - a self-hosted box's environment, a script, this repo's tests - never a binding a workspace owner can edit. (Flat `auth_type`/`google_auth_scopes` kwargs, retired when opteryx-core's connector cache stopped hashing registration kwargs, raise a clear `ValueError` on both classes.)
+`UnrestrictedIcebergMetastore` takes any catalog type (`sql`, `hive`, `glue`, ...) and any property, passed through as given, and is only for configuration the deployment's *operator* writes - a self-hosted box's environment, a script, this repo's tests - never a binding a workspace owner can edit. (Flat `auth_type`/`google_auth_scopes` kwargs, retired when opteryx-core's connector cache stopped hashing registration kwargs, raise a clear `ValueError` on both classes.)
 
 ### Google auth (BigLake and other Google-fronted REST catalogs)
 
@@ -63,7 +66,9 @@ register_workspace(
 )
 ```
 
-`auth={"type": "google", ...}` selects pyiceberg's built-in `GoogleAuthManager`, which authenticates via Application Default Credentials and **refreshes the token on every request** — safe for a long-lived server (a manually fetched `gcloud auth print-access-token` bearer token, by contrast, expires within the hour and is only good for one-off scripts/tests). In production this picks up Cloud Run's attached service account automatically, the same way the rest of the deployment already does — no explicit `credentials_path` needed. Stored-credential catalogs need no code at all: pass pyiceberg's `token=` or `credential=` the same way.
+`auth={"type": "google", ...}` authenticates via Application Default Credentials and **refreshes the token whenever it is no longer valid** — safe for a long-lived server (a manually fetched `gcloud auth print-access-token` bearer token, by contrast, expires within the hour and is only good for one-off scripts/tests). In production this picks up Cloud Run's attached service account automatically, the same way the rest of the deployment already does — no explicit `credentials_path` needed. Stored-credential catalogs need no code at all: pass `token=` or `credential=` the same way. A `credential` is exchanged for a token once, and again when the service says that token has expired. For a REST catalog no other sign-in type is supported.
+
+Requests to a REST catalog time out after 10 seconds without a connection, or 30 seconds without data. The second is long enough for a catalog that starts when it is asked.
 
 This is wired into [`worker.opteryx`](../worker.opteryx/app/worker.py) as the `tarchia` workspace, alongside the native `mabel_data` registration - reads from it go through the exact same query path as any native table (verified with a real `SELECT ... FROM tarchia.interop_ns.people`).
 
@@ -71,7 +76,7 @@ This is wired into [`worker.opteryx`](../worker.opteryx/app/worker.py) as the `t
 
 ### SQL catalogs: the pyiceberg catalog name must equal the workspace prefix
 
-`IcebergMetastore` passes the Opteryx workspace prefix straight through as pyiceberg's catalog *name*: `load_catalog(workspace, ...)`. For REST/Hive/Glue that name is a local label and nothing on the wire depends on it. **For `catalog_type="sql"` it is part of the data.** pyiceberg's `SqlCatalog` stores its name in the `catalog_name` column of its metadata tables and filters every lookup on it, so a table written under catalog name `warehouse` is simply not there when read back under the name `my_workspace`.
+`UnrestrictedIcebergMetastore` passes the Opteryx workspace prefix straight through as pyiceberg's catalog *name*: `load_catalog(workspace, ...)`. For Hive/Glue that name is a local label and nothing on the wire depends on it. **For `catalog_type="sql"` it is part of the data.** pyiceberg's `SqlCatalog` stores its name in the `catalog_name` column of its metadata tables and filters every lookup on it, so a table written under catalog name `warehouse` is simply not there when read back under the name `my_workspace`.
 
 The failure is silent and unhelpful: `load_dataset` gets `NoSuchTableError` and raises a bare `DatasetNotFound`, exactly as if the table had never been created. There is no hint that the metadata row exists under a different catalog name.
 
@@ -100,7 +105,7 @@ If you already have a SQL catalog written under a different name, either registe
 
 ### What `SHOW SNAPSHOTS` can and cannot tell you about an Iceberg table
 
-opteryx-core's snapshot output was defined against opteryx-catalog's own commit records, which are richer than Iceberg's. `IcebergSnapshot` (in `dataset.py`) adapts a pyiceberg snapshot into that shape; three columns are **always `NULL`** for an Iceberg-backed table, because the Iceberg spec has nowhere to record them:
+opteryx-core's snapshot output was defined against opteryx-catalog's own commit records, which are richer than Iceberg's. `IcebergSnapshot` (in `dataset.py`) adapts an Iceberg snapshot into that shape; three columns are **always `NULL`** for an Iceberg-backed table, because the Iceberg spec has nowhere to record them:
 
 | Column | Why it is null |
 |---|---|
@@ -121,11 +126,12 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 - Iceberg views (Iceberg's view spec has no equivalent here yet).
 - Opteryx's own sketch-based pruning stats (`min_k_hashes`/histograms) — standard Iceberg manifests don't carry them; queries fall back to standard bounds-based pruning.
 - Some nested Iceberg types. A struct, a map with string keys, and a list with a struct or map at the bottom read as JSON text; a list of a plain scalar reads as an ARRAY. A list of lists of a scalar, a map whose keys are not strings, and a list of a scalar with no ARRAY element type are refused by `IcebergDataset.schema()` with the cause named, rather than misrepresented. Note this makes a table with *any* such column unreadable, including for a query that touches only its other columns.
+- A column added with a default value for existing rows (`initial-default`, format version 3). The scan would read those rows as NULL, so the table is refused the same way. A snapshot from before the column was added still reads.
 - Iceberg's own triggers/views listings (`list_views`/`list_triggers` return empty, which is the truthful answer for a Tier 1 reader rather than a stub).
 
 ## Writing
 
-**A connected catalog is read-only unless the metastore is given `access="read_write"`.** This holds for both `IcebergMetastore` and `UnrestrictedIcebergMetastore`, so a caller that passes no setting cannot write. `access` (`"read"` or `"read_write"`) never reaches pyiceberg.
+**A connected catalog is read-only unless the metastore is given `access="read_write"`.** This holds for both `IcebergMetastore` and `UnrestrictedIcebergMetastore`, so a caller that passes no setting cannot write. `access` (`"read"` or `"read_write"`) never reaches the catalog client.
 
 In the hosted product the setting is a property of the workspace, off by default, which an owner changes with:
 
@@ -146,7 +152,7 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 
 `CREATE SCHEMA ws.ns`, `CREATE TABLE ws.ns.t (...)` and `INSERT INTO ws.ns.t SELECT ...` (`opteryx_iceberg/writes.py`):
 
-- Every file is written by rugo: Parquet data files (with the Iceberg field-ids in their schema) under `<table>/data/`, and the Avro manifest and manifest list. pyiceberg is only the catalog client: `create_namespace`, `create_table`, and one `commit_table` per INSERT.
+- Every file is written by rugo: Parquet data files (with the Iceberg field-ids in their schema) under `<table>/data/`, and the Avro manifest and manifest list. The catalog is asked only to create the namespace or table, and for one commit per INSERT.
 - An INSERT is an Iceberg fast append: one new manifest of ADDED entries, plus the parent snapshot's manifests carried over. The commit asserts `main` still points at the parent, so a concurrent commit fails the INSERT (`ConcurrentModificationError`), never overwrites.
 - Created tables are format-version 2, unpartitioned, unsorted, default properties. Types: BOOLEAN, INTEGER, BIGINT, REAL, DOUBLE, DATE, microsecond TIMESTAMP, VARCHAR, VARBINARY, UUID, DECIMAL(p ≤ 18); anything else is refused at CREATE TABLE.
 - Bounds are written for numeric, date, timestamp and decimal columns. String, binary and UUID columns get null and value counts but no bounds: the engine's string statistic is an 8-byte prefix key, from which a valid upper bound cannot be rebuilt.
@@ -156,7 +162,7 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - `TRUNCATE` is one `delete` snapshot. An empty table is left as it is.
 - No replace or truncate deletes a data file, so earlier snapshots still read. Nothing here expires snapshots yet, so replaced files accumulate.
 - `DROP TABLE` does not request a purge: the table leaves the catalog and its files stay in storage, unless the catalog removes them by its own policy. `DROP SCHEMA` is refused while the namespace holds anything.
-- When a commit's outcome is unknown (a 5xx other than 501, a 408, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
+- When a commit's outcome is unknown (a 5xx other than 501, a 408, a timeout, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
 - Refused by name: RENAME, ALTER, MERGE/UPDATE/DELETE, materialized views, replacing a table that has delete files or an earlier partition spec, partitioned tables, nested columns, non-v2 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
 
 ## Local development
@@ -169,7 +175,7 @@ Sibling `opteryx-catalog`/`opteryx-core` checkouts are referenced via `sys.path`
 python -m pytest tests/ -v
 ```
 
-Tests run against pyiceberg's own local `SqlCatalog` (SQLite metadata + local-disk `FileIO`) — no server, no Docker required.
+Tests run against pyiceberg's own local `SqlCatalog` (SQLite metadata + local-disk `FileIO`), and against a REST catalog served from one on 127.0.0.1 (`tests/_rest_service.py`) — no Docker required. `tests/test_rest.py` compares the REST client's requests with the ones pyiceberg's sends, and checks that a REST read and write never import pyiceberg.
 
 ### Lakekeeper (REST catalog over S3, in CI)
 

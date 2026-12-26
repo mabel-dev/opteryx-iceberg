@@ -27,11 +27,13 @@ from opteryx_iceberg.dataset import IcebergDataset
 from opteryx_iceberg.fileio import RESERVED_BUCKETS_ENV
 from opteryx_iceberg.fileio import AnyLocation
 from opteryx_iceberg.fileio import IcebergFileIO
-from opteryx_iceberg.fileio import OpteryxFileIO
-from opteryx_iceberg.fileio import TenantFileIO
 from opteryx_iceberg.fileio import TenantLocations
 from opteryx_iceberg.manifests import ManifestDataFile
-from opteryx_iceberg.metastore import _GuardedRestCatalog
+from opteryx_iceberg.metadata import Metadata
+from opteryx_iceberg.metadata import Table
+from opteryx_iceberg.pyiceberg_catalog import OpteryxFileIO
+from opteryx_iceberg.pyiceberg_catalog import OpteryxOutputFile
+from opteryx_iceberg.rest import RestCatalog
 
 RESERVED = "gs://opteryx_data, s3://opteryx-results,gs://shared-name"
 
@@ -147,7 +149,7 @@ def test_an_operator_catalog_keeps_every_location():
 @pytest.mark.parametrize("location", ["/etc/passwd", "gs://opteryx_data/ws/t/metadata/snap.avro"])
 def test_a_tenant_read_is_refused_before_storage_is_touched(reserved, no_storage, location):
     with pytest.raises(PermissionError):
-        TenantFileIO({}).new_input(location).open()
+        IcebergFileIO({}, TenantLocations()).new_input(location).open()
     no_storage.assert_not_called()
 
 
@@ -156,16 +158,15 @@ def test_a_tenant_read_is_refused_before_storage_is_touched(reserved, no_storage
 )
 def test_a_tenant_write_is_refused_before_storage_is_touched(reserved, no_storage, location):
     with pytest.raises(PermissionError):
-        TenantFileIO({}).new_output(location).create()
-    with pytest.raises(PermissionError):
-        TenantFileIO({}).delete(location)
-    with pytest.raises(PermissionError):
         IcebergFileIO({}, TenantLocations()).new_output(location).create()
+    with pytest.raises(PermissionError):
+        IcebergFileIO({}, TenantLocations()).delete(location)
     no_storage.assert_not_called()
 
 
 def test_an_output_files_read_back_keeps_the_tenant_policy(reserved, no_storage):
-    output = TenantFileIO({}).new_output("gs://opteryx_data/ws/t/metadata/v1.json")
+    writer = fileio._ObjectWriter({}, TenantLocations())
+    output = OpteryxOutputFile("gs://opteryx_data/ws/t/metadata/v1.json", writer)
     with pytest.raises(PermissionError):
         output.to_input_file().open()
 
@@ -181,9 +182,17 @@ def test_an_operator_read_of_a_local_file_still_works(tmp_path):
 
 def _dataset(io, file_path):
     """An IcebergDataset over one snapshot whose manifest names `file_path`."""
-    table = MagicMock()
-    table.schema.return_value = SimpleNamespace(fields=[])
-    table.schemas.return_value = {}
+    metadata = Metadata(
+        {
+            "format-version": 2,
+            "location": "gs://customer-lake/t",
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+            "current-snapshot-id": 1,
+            "snapshots": [{"snapshot-id": 1, "timestamp-ms": 1, "manifest-list": "gs://customer-lake/t/l.avro"}],
+        }
+    )
+    table = Table(("ns", "t"), metadata, {}, catalog=None)
     data_file = ManifestDataFile(file_path, "PARQUET", 10, 100, ([], [], [], []))
     planned = patch("opteryx_iceberg.dataset.plan_data_files", return_value=[data_file])
     return IcebergDataset("ns.t", table, io), planned
@@ -198,20 +207,20 @@ def test_a_tenant_manifest_cannot_hand_the_engine_a_file_that_is_not_the_tenants
 ):
     """The data files are read by opteryx-core's scan, not through the FileIO, so
     this is the only place their location is decided."""
-    dataset, planned = _dataset(TenantFileIO({}), file_path)
+    dataset, planned = _dataset(IcebergFileIO({}, TenantLocations()), file_path)
     with planned, pytest.raises(PermissionError):
         list(dataset._manifest_entries(None))
 
 
 def test_a_tenant_manifest_naming_the_tenants_own_bucket_is_served(reserved):
-    dataset, planned = _dataset(TenantFileIO({}), "gs://customer-lake/t/data/0.parquet")
+    dataset, planned = _dataset(IcebergFileIO({}, TenantLocations()), "gs://customer-lake/t/data/0.parquet")
     with planned:
         (entry,) = dataset._manifest_entries(None)
     assert entry["file_path"] == "gs://customer-lake/t/data/0.parquet"
 
 
 def test_an_operator_manifest_may_name_local_data_files():
-    dataset, planned = _dataset(OpteryxFileIO({}), "file:///var/lake/t/data/0.parquet")
+    dataset, planned = _dataset(IcebergFileIO({}, AnyLocation()), "file:///var/lake/t/data/0.parquet")
     with planned:
         (entry,) = dataset._manifest_entries(None)
     assert entry["file_path"] == "/var/lake/t/data/0.parquet"
@@ -227,49 +236,53 @@ BIGLAKE = {
 
 
 def _metastore(cls, **properties):
-    # each class's own REST catalog: _TenantRestCatalog / _GuardedRestCatalog
-    target = "_TenantRestCatalog" if cls is IcebergMetastore else "_GuardedRestCatalog"
-    with patch(f"opteryx_iceberg.metastore.{target}") as construct:
+    with patch("opteryx_iceberg.metastore.RestCatalog") as construct:
         metastore = cls(workspace="ws", **properties)
     metastore._catalog = MagicMock()
-    metastore._catalog.load_table.return_value = SimpleNamespace(io=SimpleNamespace(properties={}))
+    metastore._catalog.load_table.return_value = SimpleNamespace(properties={})
     return construct, metastore
 
 
 def test_a_tenant_metastore_reads_and_writes_through_tenant_locations():
     construct, metastore = _metastore(IcebergMetastore, **BIGLAKE)
-    assert construct.call_args.kwargs["py-io-impl"] == "opteryx_iceberg.fileio.TenantFileIO"
-    assert type(metastore.load_dataset("ns.t")._io) is TenantFileIO
+    assert construct.call_args.args == (BIGLAKE, True)  # hardened: opteryx_iceberg.egress
+    assert type(metastore.load_dataset("ns.t")._io.policy) is TenantLocations
     assert type(metastore.io._reader.policy) is TenantLocations
     assert type(metastore.io._writer.policy) is TenantLocations
+
+
+def test_a_stricter_metastore_is_still_a_tenants():
+    class Stricter(TenantLocations):
+        pass
+
+    class StricterMetastore(IcebergMetastore):
+        _locations = Stricter
+
+    construct, metastore = _metastore(StricterMetastore, **BIGLAKE)
+    assert construct.call_args.args == (BIGLAKE, True)
+    assert type(metastore.load_dataset("ns.t")._io.policy) is Stricter
 
 
 def test_an_operator_metastore_keeps_every_location():
     construct, metastore = _metastore(
         UnrestrictedIcebergMetastore, uri="http://localhost:8181/catalog", warehouse="w"
     )
-    assert construct.call_args.kwargs["py-io-impl"] == "opteryx_iceberg.fileio.OpteryxFileIO"
-    assert type(metastore.load_dataset("ns.t")._io) is OpteryxFileIO
+    assert construct.call_args.args[1] is False
+    assert type(metastore.load_dataset("ns.t")._io.policy) is AnyLocation
     assert type(metastore.io._reader.policy) is AnyLocation
 
 
-@pytest.fixture
-def catalog_server():
+def test_a_served_py_io_impl_cannot_lift_a_tenant_catalogs_location_policy():
+    """The properties a table is served with are its catalog owner's; naming the
+    operator's FileIO there must not lift the tenant's location policy."""
     # the same 127.0.0.1 REST catalog test_catalog_properties pins the /v1/config guard with
     from test_catalog_properties import _FakeRestCatalog
 
-    server = _FakeRestCatalog({"overrides": {"prefix": "p"}})
-    yield server.uri
+    served = {"py-io-impl": "opteryx_iceberg.pyiceberg_catalog.OpteryxFileIO"}
+    server = _FakeRestCatalog({"overrides": {"prefix": "p"}}, served)
+    # 127.0.0.1 is not public, so the client alone is an operator's
+    client = RestCatalog({"uri": server.uri}, tenant=False)
+    with patch("opteryx_iceberg.metastore.RestCatalog", return_value=client):
+        metastore = IcebergMetastore(workspace="ws", **BIGLAKE)
+    assert type(metastore.load_dataset("ns.t")._io.policy) is TenantLocations
     server.close()
-
-
-def test_a_served_py_io_impl_cannot_swap_a_tenant_catalog_back_to_the_operator_fileio(
-    catalog_server,
-):
-    """pyiceberg builds a table's FileIO from properties the catalog's owner serves;
-    naming OpteryxFileIO there would lift the tenant's location policy."""
-    catalog = _GuardedRestCatalog(
-        "ws", uri=catalog_server, warehouse="w", **{"py-io-impl": fileio.TENANT_PY_IO_IMPL}
-    )
-    io = catalog._load_file_io({"py-io-impl": fileio.PY_IO_IMPL}, "gs://b/m.json")
-    assert type(io) is TenantFileIO

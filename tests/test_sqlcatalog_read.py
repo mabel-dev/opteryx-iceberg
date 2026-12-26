@@ -111,25 +111,22 @@ def test_display_types_preserve_physical_width():
     number of rows. INTEGER/BIGINT and DOUBLE/FLOAT are interchangeable names in
     SQL; the widths behind them are not interchangeable here.
     """
-    from pyiceberg.types import DoubleType
-    from pyiceberg.types import FloatType
-    from pyiceberg.types import IntegerType
-    from pyiceberg.types import LongType
 
     from opteryx_iceberg.dataset import _display_type
+    from opteryx_iceberg.metadata import parse_type
 
-    assert _display_type(IntegerType()) == "INT32"
-    assert _display_type(LongType()) == "INT64"
-    assert _display_type(FloatType()) == "FLOAT32"
-    assert _display_type(DoubleType()) == "FLOAT64"
+    assert _display_type(parse_type("int")) == "INT32"
+    assert _display_type(parse_type("long")) == "INT64"
+    assert _display_type(parse_type("float")) == "FLOAT32"
+    assert _display_type(parse_type("double")) == "FLOAT64"
 
 
 def test_binary_is_varbinary():
     """Iceberg `binary` binds as VARBINARY - the type core's parquet reader gives
     an unannotated BYTE_ARRAY column when it reads the file directly - so the
     same file means the same thing through the catalog as without it."""
-    from pyiceberg.types import BinaryType
 
     from opteryx_iceberg.dataset import _display_type
+    from opteryx_iceberg.metadata import parse_type
 
-    assert _display_type(BinaryType()) == "VARBINARY"
+    assert _display_type(parse_type("binary")) == "VARBINARY"

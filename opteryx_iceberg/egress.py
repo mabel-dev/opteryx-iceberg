@@ -3,14 +3,12 @@
 A workspace owner chooses their catalog's `uri` and `oauth2-server-uri`, and the
 process that connects is inside Opteryx's network: a VM with the metadata server,
 its own local ports, and the VPC's other hosts. https-only is not enough on its
-own. pyiceberg's REST client is a plain `requests.Session`, which follows a
-redirect wherever it points (https to http included), resolves the name again for
+own. A plain `requests.Session` follows a redirect wherever it points (https to http included), resolves the name again for
 each connection (so a name can answer public for a check and private for the
-connect), and quotes an unparseable response body in its error - which reaches
-the tenant. Together those make the catalog an internal HTTP client with its
+connect). With an error that quotes the response, those make the catalog an internal HTTP client with its
 responses reflected back.
 
-`harden(session)` closes all three for a session pyiceberg is about to use:
+`harden(session)` closes both for the session a catalog is reached on:
 
 - every connection goes to an address checked to be public, and to exactly the
   address that was checked (`_PinnedHTTPSConnection`): no re-resolution between
@@ -20,9 +18,8 @@ responses reflected back.
   consulted (`trust_env = False`), so no configured proxy re-resolves the name
   on our behalf.
 
-Used for tenant catalogs only (`_TenantRestCatalog` in opteryx_iceberg.metastore):
-an operator's catalog may legitimately be private - a local Lakekeeper, a VPC
-service - and is not hardened.
+Used for tenant catalogs only (opteryx_iceberg.rest): an operator's catalog may
+legitimately be private - a local Lakekeeper, a VPC service - and is not hardened.
 """
 
 from __future__ import annotations

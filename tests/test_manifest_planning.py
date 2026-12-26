@@ -35,6 +35,7 @@ from pyiceberg.types import StringType
 
 from opteryx_iceberg.dataset import _column_type
 from opteryx_iceberg.manifests import plan_data_files
+from opteryx_iceberg.metadata import parse_type
 
 SCHEMA = Schema(
     NestedField(1, "id", LongType(), required=False),
@@ -42,6 +43,11 @@ SCHEMA = Schema(
     NestedField(3, "v", DoubleType(), required=False),
 )
 BY_CAT = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "cat"))
+
+
+def _ours(field_type):
+    """A pyiceberg type as this package's own."""
+    return parse_type(field_type.model_dump(mode="json", by_alias=True))
 
 
 def _batch(k, cats=("c0", "c1", "c2")):
@@ -64,7 +70,7 @@ def _catalog(tmp_path):
 def _ordinal_types(table):
     types = {}
     for field in table.schema().fields:
-        column_type = _column_type(field.field_type)
+        column_type = _column_type(_ours(field.field_type))
         if column_type is not None:
             types[field.field_id] = column_type.physical
     return types
@@ -98,7 +104,7 @@ def _expected(table, data_file):
 
     def ordinal(bounds, field_id):
         field = by_id.get(field_id)
-        column_type = None if field is None else _column_type(field.field_type)
+        column_type = None if field is None else _column_type(_ours(field.field_type))
         if field_id not in bounds or column_type is None:
             return None
         return column_type.ordinalize(from_bytes(field.field_type, bounds[field_id]))

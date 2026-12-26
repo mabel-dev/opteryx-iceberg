@@ -227,14 +227,14 @@ PLANNED_WRITES = [
 def test_a_write_is_refused_before_its_query_runs(service, monkeypatch, statement):
     session = service.session(None)
     read = []
-    opened = fileio.OpteryxFileIO.new_input
+    opened = fileio.IcebergFileIO.new_input
 
     def new_input(self, location):
         if location.endswith(".parquet"):
             read.append(location)
         return opened(self, location)
 
-    monkeypatch.setattr(fileio.OpteryxFileIO, "new_input", new_input)
+    monkeypatch.setattr(fileio.IcebergFileIO, "new_input", new_input)
     monkeypatch.setattr("opteryx.managers.execution.execute", read.append)
     with pytest.raises(ReadOnlyConnectorError) as caught:
         list(session.execute_to_morsels(statement.format(ws=service.workspace)))

@@ -1,9 +1,9 @@
 """IcebergMetastore refuses catalog config outside its allow-list.
 
 A workspace's catalog binding is written by its owner - any signed-up user - and
-used to be forwarded to pyiceberg verbatim. pyiceberg imports and calls the class
-an `auth.impl` names (code execution), and its Google auth manager sends the
-process's own access token to whatever `uri` says. These tests pin both payloads
+used to be forwarded to pyiceberg verbatim, which imports and calls the class an
+`auth.impl` names (code execution). Google auth sends the process's own access
+token to whatever `uri` says. These tests pin both payloads
 as refused, pin the documented bindings as accepted, and pin that a REST
 catalog's SERVER cannot reintroduce either through its /v1/config response.
 """
@@ -24,8 +24,7 @@ import pytest
 
 from opteryx_iceberg import IcebergMetastore
 from opteryx_iceberg import UnrestrictedIcebergMetastore
-from opteryx_iceberg.fileio import OpteryxFileIO
-from opteryx_iceberg.metastore import _GuardedRestCatalog
+from opteryx_iceberg.fileio import IcebergFileIO
 
 GOOGLE_AUTH = {
     "type": "google",
@@ -53,12 +52,13 @@ TOKEN_EXFIL_BINDING = {
 
 
 def _captured(**binding):
-    """What IcebergMetastore hands pyiceberg's REST catalog, without a network."""
+    """What IcebergMetastore hands its REST client, without a network."""
     construct = MagicMock()
-    with patch("opteryx_iceberg.metastore._TenantRestCatalog", construct):
+    with patch("opteryx_iceberg.metastore.RestCatalog", construct):
         IcebergMetastore(workspace="ws", **binding)
-    (name,), properties = construct.call_args
-    return name, properties
+    properties, tenant = construct.call_args.args
+    assert tenant is True
+    return properties
 
 
 # ── the payloads ──────────────────────────────────────────────────────────────
@@ -67,12 +67,12 @@ def _captured(**binding):
 def test_custom_auth_impl_is_refused_before_anything_is_imported_or_called():
     with (
         patch("subprocess.Popen") as popen,
-        patch("pyiceberg.catalog.rest.auth.AuthManagerFactory.create") as factory,
+        patch("importlib.import_module") as imported,
         pytest.raises(ValueError, match="only supported auth"),
     ):
         IcebergMetastore(workspace="evil", **RCE_BINDING)
     popen.assert_not_called()
-    factory.assert_not_called()
+    imported.assert_not_called()
 
 
 def test_google_auth_to_a_non_google_address_is_refused_before_a_token_is_fetched():
@@ -126,7 +126,7 @@ def test_other_auth_shapes_are_refused(auth):
         {"ssl": {"cabundle": "/etc/passwd"}},
         {"rest.sigv4-enabled": "true"},
         {"client.access-key-id": "x"},
-        {"connect-timeout": 5},  # not a pyiceberg REST property: it would do nothing
+        {"connect-timeout": 5},  # not a REST property: it would do nothing
         {"auth_type": "google"},  # retired flat spelling
         {"type": "rest"},
     ],
@@ -163,7 +163,7 @@ def test_addresses_must_be_https(binding):
 # ── the documented bindings still work ────────────────────────────────────────
 
 
-def test_polaris_binding_with_a_stored_credential_reaches_pyiceberg_unchanged():
+def test_polaris_binding_with_a_stored_credential_reaches_the_client_unchanged():
     # docs: "Connecting an Iceberg Catalog" - Example: Apache Polaris, stored
     # credential injected at `credential`.
     binding = {
@@ -175,15 +175,13 @@ def test_polaris_binding_with_a_stored_credential_reaches_pyiceberg_unchanged():
         "header.X-Iceberg-Access-Delegation": "",
         "credential": "client-id:client-secret",
     }
-    name, properties = _captured(**binding)
-    assert name == "ws"
     expected = {k: v for k, v in binding.items() if k != "catalog_type"}
-    assert properties == {"py-io-impl": "opteryx_iceberg.fileio.TenantFileIO", **expected}
+    assert _captured(**binding) == expected
 
 
-def test_biglake_binding_with_ambient_google_auth_reaches_pyiceberg_unchanged():
+def test_biglake_binding_with_ambient_google_auth_reaches_the_client_unchanged():
     # docs: Example: Google BigLake.
-    _, properties = _captured(
+    properties = _captured(
         catalog_type="rest",
         uri=BIGLAKE,
         warehouse="gs://bucket",
@@ -195,7 +193,7 @@ def test_biglake_binding_with_ambient_google_auth_reaches_pyiceberg_unchanged():
 
 
 def test_bearer_token_binding_and_the_defaults():
-    _, properties = _captured(uri="https://c.example/api", warehouse="w", token="tk")
+    properties = _captured(uri="https://c.example/api", warehouse="w", token="tk")
     assert properties["token"] == "tk"
 
 
@@ -203,16 +201,33 @@ def test_bearer_token_binding_and_the_defaults():
 
 
 class _FakeRestCatalog:
-    """A REST catalog on 127.0.0.1 answering /v1/config with `config` and listing one namespace."""
+    """A REST catalog on 127.0.0.1 answering /v1/config with `config`, listing one
+    namespace, and serving `ns.t` with `table_config` for the client."""
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, table_config: dict | None = None):
         payload = json.dumps(config).encode()
+        table = json.dumps(
+            {
+                "metadata-location": "gs://customer-lake/t/metadata/1.json",
+                "metadata": {
+                    "format-version": 2,
+                    "location": "gs://customer-lake/t",
+                    "current-schema-id": 0,
+                    "schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+                    # the owner of the catalog writes this too
+                    "properties": table_config or {},
+                },
+                "config": table_config or {},
+            }
+        ).encode()
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path.startswith("/v1/config"):
                     body = payload
-                elif self.path.startswith("/v1/p/namespaces"):
+                elif self.path == "/v1/p/namespaces/ns/tables/t":
+                    body = table
+                elif self.path == "/v1/p/namespaces":
                     body = b'{"namespaces": [["ns"]]}'
                 else:
                     self.send_response(404)
@@ -239,8 +254,8 @@ class _FakeRestCatalog:
 def served():
     servers = []
 
-    def start(config):
-        server = _FakeRestCatalog(config)
+    def start(config, table_config=None):
+        server = _FakeRestCatalog(config, table_config)
         servers.append(server)
         return server.uri
 
@@ -250,7 +265,7 @@ def served():
 
 
 # The plain http:// address needs the operator class; the server-side guard is the
-# same _GuardedRestCatalog under both classes.
+# same opteryx_iceberg.rest.RestCatalog under both classes.
 
 
 def test_an_ordinary_server_config_is_accepted(served):
@@ -270,6 +285,9 @@ def test_an_ordinary_server_config_is_accepted(served):
         {"overrides": {"py-io-impl": "subprocess.getoutput"}},
         {"overrides": {"oauth2-server-uri": "http://169.254.169.254/"}},
         {"overrides": {"ssl": {"cabundle": "/etc/passwd"}}},
+        {"defaults": {"rest.sigv4-enabled": "true"}},
+        {"overrides": {"token": "theirs"}},
+        {"overrides": {"credential": "their:secret"}},
     ],
 )
 def test_a_server_cannot_set_transport_auth_or_code_properties(served, served_config):
@@ -285,17 +303,15 @@ def test_a_server_cannot_set_transport_auth_or_code_properties(served, served_co
 
 
 def test_a_served_or_table_property_py_io_impl_never_names_the_table_fileio(served):
-    """A table's FileIO is built from its metadata properties and the load-table
-    `config`, both written by the catalog's owner; pyiceberg would import and call
-    whatever `py-io-impl` they name (here subprocess.getoutput, i.e. a shell)."""
-    uri = served({"overrides": {"prefix": "p"}})
-    catalog = _GuardedRestCatalog(
-        "ws", uri=uri, warehouse="w", **{"py-io-impl": "opteryx_iceberg.fileio.OpteryxFileIO"}
-    )
+    """A table's metadata properties and its load-table `config` are both written by
+    the catalog's owner; pyiceberg would import and call whatever `py-io-impl` they
+    name (here subprocess.getoutput, i.e. a shell)."""
+    uri = served({"overrides": {"prefix": "p"}}, {"py-io-impl": "subprocess.getoutput"})
+    metastore = UnrestrictedIcebergMetastore(workspace="ws", uri=uri, warehouse="w")
     with patch("subprocess.getoutput") as getoutput:
-        io = catalog._load_file_io({"py-io-impl": "subprocess.getoutput"}, "s3://b/m.json")
+        dataset = metastore.load_dataset("ns.t")
     getoutput.assert_not_called()
-    assert type(io) is OpteryxFileIO
+    assert type(dataset._io) is IcebergFileIO
 
 
 # ── carried over from the pass-through era ────────────────────────────────────
@@ -309,7 +325,7 @@ def test_retired_flat_auth_kwargs_raise_on_the_operator_class():
 
 
 def test_a_callers_py_io_impl_is_refused_on_the_operator_class():
-    """Manifests are always read through OpteryxFileIO (see load_dataset), so
+    """Manifests are always read through opteryx-core (see load_dataset), so
     a caller's `py-io-impl` could only be silently ignored - it is refused."""
     with pytest.raises(ValueError, match="py-io-impl.*not configurable"):
         UnrestrictedIcebergMetastore(
