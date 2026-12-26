@@ -218,21 +218,38 @@ class TenantLocations:
 
 
 class _ObjectReader:
-    """Whole-object reads for one set of Iceberg properties, of the locations
-    `policy` admits."""
+    """Reads for one set of Iceberg properties, of the locations `policy` admits."""
 
     def __init__(self, properties: dict, policy):
         self._properties = properties
         self.policy = policy
         self._checked: set = set()
 
-    def read(self, location: str) -> bytes:
+    def _open(self, location: str) -> tuple:
+        """(filesystem, path) for `location`, once the policy admits it."""
         self.policy.check(location)
         protocol, path = _resolve(location)
         filesystem = _filesystem(protocol)
         if protocol not in self._checked:
             _check_identity(protocol, filesystem, self._properties)
             self._checked.add(protocol)
+        return filesystem, path
+
+    def read_ranges(self, location: str, ranges: list[tuple[int, int]]) -> list:
+        """The bytes of each (offset, length) of the object at `location`, in order.
+        A store that returns any other number of bytes raises."""
+        filesystem, path = self._open(location)
+        found = filesystem.read_ranges(path, ranges)
+        for (offset, length), data in zip(ranges, found, strict=True):
+            if len(data) != length:
+                raise ValueError(
+                    f"opteryx-iceberg asked for {length} bytes at {offset} of {location!r} "
+                    f"and was given {len(data)}."
+                )
+        return found
+
+    def read(self, location: str) -> bytes:
+        filesystem, path = self._open(location)
         handle = filesystem.open_input_stream(path)
         try:
             return bytes(handle.memoryview)
@@ -397,7 +414,7 @@ def keep_files(locations) -> None:
 
 
 class IcebergFileIO(FileIO):
-    """opteryx_catalog's FileIO surface over the same whole-object reads, of the
+    """opteryx_catalog's FileIO surface over the same reads, of the
     locations `policy` admits (`AnyLocation` / `TenantLocations`)."""
 
     def __init__(self, properties: dict | None, policy):
@@ -408,6 +425,9 @@ class IcebergFileIO(FileIO):
 
     def new_input(self, location: str) -> IcebergInputFile:
         return IcebergInputFile(location, self._reader)
+
+    def read_ranges(self, location: str, ranges: list[tuple[int, int]]) -> list:
+        return self._reader.read_ranges(location, ranges)
 
     def new_output(self, location: str) -> "IcebergOutputFile":
         return IcebergOutputFile(location, self._writer)

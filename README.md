@@ -119,9 +119,9 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 
 ## What's not (yet)
 
-- **Merge-on-read delete files.** Iceberg v2 can express a delete either by rewriting the data file (copy-on-write) or by committing a *delete file* beside it (merge-on-read) that the reader must subtract at scan time. This package does not do that subtraction, so a table carrying delete files is **refused** with a `NotImplementedError` naming the cause, rather than read — reading it without applying them would return deleted rows as live data, silently.
+- **Delete files other than v3 deletion vectors.** An Iceberg writer can delete rows by rewriting the data file (copy-on-write) or by recording the deleted rows beside it (merge-on-read), which the reader must subtract. Format version 3 records them as *deletion vectors*, and those are applied, to Parquet data files. Version 2's position delete files and equality delete files are not: a table where one applies is **refused** with a `NotImplementedError` naming the cause, rather than read, because reading it without applying them would return deleted rows as live data. So is a deletion vector on an Avro or ORC data file, or one that contradicts another.
 
-  Copy-on-write tables are unaffected, and that is everything `pyiceberg` itself writes (it has no merge-on-read write path). **Spark, Flink and Trino do write merge-on-read deletes**, so this is the limitation most likely to be met on a remote catalog written by something other than pyiceberg. Lifting it means implementing positional and equality delete application.
+  Copy-on-write tables are unaffected, and that is everything `pyiceberg` itself writes. **Spark, Flink and Trino do write merge-on-read deletes**: on a version 3 table as deletion vectors, on a version 2 table as the delete files refused here.
 - Any write path — that's Tier 2, [below](#writing).
 - Iceberg views (Iceberg's view spec has no equivalent here yet).
 - Opteryx's own sketch-based pruning stats (`min_k_hashes`/histograms) — standard Iceberg manifests don't carry them; queries fall back to standard bounds-based pruning.

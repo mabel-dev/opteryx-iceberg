@@ -41,6 +41,7 @@ from opteryx.exceptions import NotSupportedError
 from opteryx.models.dataset_format import MixedFormatDatasetError
 
 from opteryx_iceberg import UnrestrictedIcebergMetastore
+from opteryx_iceberg.dataset import IcebergDataset
 
 UTC = datetime.timezone.utc
 _workspaces = itertools.count()
@@ -265,3 +266,29 @@ def test_an_avro_table_still_prunes_by_nothing_it_does_not_have(env):
     env.add(env.avro_file("a.avro", FIELDS, ROWS))
     assert env.rows(f"SELECT COUNT(*) FROM {env.name} WHERE id = 3") == [(1,)]
     assert env.rows(f"SELECT COUNT(*) FROM {env.name} WHERE id = 999") == [(0,)]
+
+
+def test_the_engine_refuses_deleted_rows_in_an_avro_file(env, monkeypatch):
+    """Planning refuses a deletion vector on an Avro file; this is the engine's own
+    refusal behind it, for a manifest that says otherwise. An Avro scan does not
+    subtract deleted rows, so it would return them. COUNT(*) is answered from the
+    manifest, which counts them, and is right without a scan."""
+    env.add(env.avro_file("a.avro", FIELDS, ROWS))
+    entries = IcebergDataset._manifest_entries
+
+    def with_deletes(self, *args, **kwargs):
+        for entry in entries(self, *args, **kwargs):
+            yield entry | {
+                "deleted_record_count": 1,
+                "delete_file_path": "d.puffin",
+                "delete_content_offset": 4,
+                "delete_content_size": 50,
+            }
+
+    monkeypatch.setattr(IcebergDataset, "_manifest_entries", with_deletes)
+    monkeypatch.setattr(
+        IcebergDataset, "delete_vectors_for", lambda self, wanted: {e["file_path"]: [0] for e in wanted}
+    )
+    with pytest.raises(NotSupportedError, match="only applied to Parquet"):
+        env.rows(f"SELECT * FROM {env.name}")
+    assert env.rows(f"SELECT COUNT(*) FROM {env.name}") == [(len(ROWS) - 1,)]

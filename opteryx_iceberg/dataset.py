@@ -9,6 +9,7 @@ other write paths raise NotImplementedError.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote
@@ -482,6 +483,7 @@ class IcebergDataset(Dataset):
             # so the location policy is applied to each one here - under the same
             # identity, a manifest can name any file a metadata read could.
             self._io.policy.check(data_file.file_path)
+            vector = data_file.deletion_vector
             yield {
                 "file_path": _reader_path(data_file.file_path),
                 "file_format": data_file.file_format,
@@ -491,9 +493,62 @@ class IcebergDataset(Dataset):
                 "min_values": data_file.min_values,
                 "max_values": data_file.max_values,
                 "null_counts": data_file.null_counts,
+                **(
+                    {}
+                    if vector is None
+                    else {
+                        "delete_file_path": vector.path,
+                        "deleted_record_count": vector.cardinality,
+                        "delete_content_offset": vector.offset,
+                        "delete_content_size": vector.size,
+                    }
+                ),
                 # No min_k_hashes/histogram_counts - Iceberg manifests
                 # carry no equivalent sketch stats.
             }
+
+    def delete_vectors_for(self, entries: Iterable[Any]) -> dict[str, memoryview]:
+        """The deleted row positions of each of `entries` - manifest rows this dataset
+        served, each naming a deletion vector by file, offset and size - as ascending
+        uint32 (see `Dataset.delete_vectors_for`).
+
+        One read per vector, those of a Puffin file together and the files in parallel;
+        the footer is not read, since the manifest says where each vector is and a
+        vector carries its own length, checksum and (against the manifest) row count."""
+        # Not every opteryx-core this package installs beside has it, and only a table
+        # with deleted rows needs it.
+        from rugo.puffin import read_deletion_vector
+
+        by_file: dict[str, list] = {}
+        for entry in entries:
+            if entry.get("delete_content_offset") is None or entry.get("delete_content_size") is None:
+                raise ValueError(
+                    f"{entry['file_path']} of {self.identifier} has deleted rows but its "
+                    "manifest entry does not say where its deletion vector is."
+                )
+            by_file.setdefault(entry["delete_file_path"], []).append(entry)
+
+        def read(item) -> list[tuple]:
+            location, wanted = item
+            blobs = self._io.read_ranges(
+                location, [(e["delete_content_offset"], e["delete_content_size"]) for e in wanted]
+            )
+            return [(e, blob) for e, blob in zip(wanted, blobs, strict=True)]
+
+        positions = {}
+        with ThreadPoolExecutor() as pool:
+            for found in pool.map(read, by_file.items()):
+                for entry, blob in found:
+                    try:
+                        positions[entry["file_path"]] = read_deletion_vector(
+                            blob, entry["deleted_record_count"]
+                        )
+                    except RuntimeError as err:
+                        raise ValueError(
+                            f"The deleted rows of {entry['file_path']} in {self.identifier} "
+                            f"cannot be read from {entry['delete_file_path']}: {err}"
+                        ) from err
+        return positions
 
     def append(self, table):
         raise NotImplementedError(

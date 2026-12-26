@@ -18,6 +18,7 @@ import pyarrow as pa
 import pytest
 from _synthetic_deletes import commit
 from _synthetic_deletes import delete_file
+from _synthetic_deletes import deletion_vector
 from _synthetic_deletes import snapshot_with_deletes
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.conversions import from_bytes
@@ -307,6 +308,88 @@ def test_committed_merge_on_read_snapshot_is_current(partitioned):
     commit(partitioned, snap)
     assert partitioned.current_snapshot().snapshot_id == snap.snapshot_id
     assert any(task.delete_files for task in partitioned.scan().plan_files())
+
+
+# ---------------------------------------------------------------------------
+# v3 deletion vectors: matched to the one data file they name.
+
+WHERE = ("d.puffin", 4, 50, 2)
+
+
+def _vectors(table, deletes, **options):
+    """{data file: its vector's (path, offset, size, cardinality)} as planned."""
+    snap = snapshot_with_deletes(table, deletes, version=3, **options)
+    return {
+        d.file_path: d.deletion_vector
+        and (d.deletion_vector.path, d.deletion_vector.offset, d.deletion_vector.size,
+             d.deletion_vector.cardinality)
+        for d in _plan(table, snap)
+    }
+
+
+def test_deletion_vector_applies_to_the_file_it_names_only(partitioned):
+    first, second = _c0_paths(partitioned)
+    got = _vectors(partitioned, [(deletion_vector(WHERE, first, ("c0",)), None)])
+    assert got.pop(first) == WHERE
+    assert second in got and set(got.values()) == {None}
+
+
+def test_deletion_vector_of_the_data_files_own_commit_applies_and_an_older_one_does_not(partitioned):
+    # The two c0 files have data sequence numbers 1 and 2; both vectors say 1.
+    by_seq = {
+        task.file.file_path: entry.sequence_number
+        for manifest in partitioned.current_snapshot().manifests(partitioned.io)
+        for entry in manifest.fetch_manifest_entry(partitioned.io)
+        for task in partitioned.scan().plan_files()
+        if task.file.file_path == entry.data_file.file_path
+    }
+    paths = _c0_paths(partitioned)
+    got = _vectors(partitioned, [(deletion_vector(WHERE, p, ("c0",)), 1) for p in paths])
+    assert {by_seq[p]: got[p] for p in paths} == {1: WHERE, 2: None}
+
+
+def test_deletion_vector_supersedes_position_delete_files(partitioned):
+    paths = _c0_paths(partitioned)
+    old = delete_file("d.parquet", ("c0",), version=3)
+    vectors = [(deletion_vector(WHERE, p, ("c0",)), None) for p in paths]
+    assert [_vectors(partitioned, [(old, None), *vectors])[p] for p in paths] == [WHERE, WHERE]
+    # One of the two files has no vector, so the position delete file still applies to it.
+    with pytest.raises(NotImplementedError, match="merge-on-read delete files"):
+        _vectors(partitioned, [(old, None), vectors[0]])
+
+
+def test_deletion_vector_for_a_file_no_longer_live_is_ignored(partitioned):
+    got = _vectors(partitioned, [(deletion_vector(WHERE, "file:///gone.parquet", ("c0",)), None)])
+    assert set(got.values()) == {None}
+
+
+def test_contradictory_deletion_vectors_are_refused(partitioned):
+    path = _c0_paths(partitioned)[0]
+    vector = deletion_vector(WHERE, path, ("c0",))
+    for deletes, reason in [
+        ([(vector, None), (vector, None)], "2 deletion vectors in one snapshot"),
+        ([(deletion_vector(WHERE, path, ("c1",)), None)], "different partition"),
+        ([(deletion_vector(("d.puffin", 4, 50, 10**6), path, ("c0",)), None)], "its deletion vector 1000000"),
+        ([(deletion_vector(WHERE, None, ("c0",)), None)], "does not say which data file"),
+        ([(deletion_vector(WHERE, path, ("c0",), content_offset=None), None)], "offset None"),
+        ([(deletion_vector(WHERE, path, ("c0",), content_size_in_bytes=None), None)], "size None"),
+        ([(deletion_vector(WHERE, path, ("c0",), content_offset=-1), None)], "offset -1"),
+        ([(deletion_vector(WHERE, path, ("c0",), content_size_in_bytes=0), None)], "size 0"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            _vectors(partitioned, deletes)
+
+
+@pytest.mark.parametrize("file_format", ["avro", "orc"])
+def test_deletion_vector_on_a_file_the_scan_cannot_subtract_from_is_refused(file_format):
+    from opteryx_iceberg.manifests import DeletionVector
+    from opteryx_iceberg.manifests import ManifestDataFile
+    from opteryx_iceberg.manifests import _applicable_vector
+    from opteryx_iceberg.manifests import _Entry
+
+    data = _Entry(1, 0, None, ManifestDataFile("f", file_format, 10, 1, ([], [], [], [])))
+    with pytest.raises(NotImplementedError, match="only applied to Parquet"):
+        _applicable_vector("n.t", data, [_Entry(1, 0, None, vector=DeletionVector("p", 4, 9, 1))])
 
 
 # ---------------------------------------------------------------------------

@@ -12,10 +12,17 @@ D4 "Python in the backend for starters"). The decisions are pyiceberg's local
   (pyiceberg's metrics evaluator excludes empty files by default).
 - sequence numbers are inherited from the manifest list entry when null and the
   entry is ADDED (or the manifest's own sequence number is 0, v1).
-- position deletes are matched to data files by exact referenced path, or by
+- a v3 deletion vector (a position delete whose file format is PUFFIN) applies to
+  the one data file it names, with sequence number >= the data file's. The data
+  file carries where the vector is, and the reader subtracts it
+  (`IcebergDataset.delete_vectors_for`). Position delete files that also match the
+  data file are superseded by it, as the spec says.
+- a delete state that contradicts itself is refused, not resolved: two vectors on
+  one data file, or a vector filed under another partition than its data file's.
+- v2 position delete files are matched to data files by exact referenced path, or by
   partition (spec id + partition value) with sequence number >= the data file's
   and the delete's file_path bounds covering the data file's path. A data file
-  with any matching delete is refused (merge-on-read).
+  with any matching delete file, and no deletion vector, is refused.
 - any live equality delete is refused.
 
 A data file's bounds come out as the opteryx manifest's lists - field ids,
@@ -54,6 +61,8 @@ _CONTENT_POSITION_DELETES = 1
 _CONTENT_EQUALITY_DELETES = 2
 _MANIFEST_CONTENT_DELETES = 1
 _DATA_FILE_FORMATS = ("parquet", "avro", "orc")
+# The file format that makes a position delete entry a deletion vector (v3).
+_DELETION_VECTOR_FORMAT = "puffin"
 
 _LIST_COLUMNS = [
     "manifest_path",
@@ -78,6 +87,9 @@ _ENTRY_COLUMNS = [
     "data_file.record_count",
     "data_file.file_size_in_bytes",
 ]
+_REFERENCED = "data_file.referenced_data_file"
+_BLOB_OFFSET = "data_file.content_offset"
+_BLOB_SIZE = "data_file.content_size_in_bytes"
 _LOWER = "data_file.lower_bounds"
 _UPPER = "data_file.upper_bounds"
 _NULLS = "data_file.null_value_counts"
@@ -88,6 +100,24 @@ _ENTRY_DEFAULTS = [
 _DATA_FILE_DEFAULTS = [
     {"name": "content", "type": "int", "default": 0, "field-id": 134},
 ]
+# Where a deletion vector is; read from delete manifests only.
+_DELETE_FILE_DEFAULTS = [
+    {"name": "referenced_data_file", "type": ["null", "string"], "default": None, "field-id": 143},
+    {"name": "content_offset", "type": ["null", "long"], "default": None, "field-id": 144},
+    {"name": "content_size_in_bytes", "type": ["null", "long"], "default": None, "field-id": 145},
+]
+
+
+class DeletionVector:
+    """Where one data file's deleted rows are: a blob of a Puffin file."""
+
+    __slots__ = ("cardinality", "offset", "path", "size")
+
+    def __init__(self, path: str, offset: int, size: int, cardinality: int):
+        self.path = path
+        self.offset = offset
+        self.size = size
+        self.cardinality = cardinality
 
 
 class ManifestDataFile:
@@ -95,9 +125,13 @@ class ManifestDataFile:
 
     `field_ids` is the sorted union of the field ids with a lower or upper bound;
     `min_values` / `max_values` are their ordinal keys and `null_counts` their
-    null counts, aligned with `field_ids`, None where absent."""
+    null counts, aligned with `field_ids`, None where absent.
+
+    `record_count` is the rows in the file; `deletion_vector` names those deleted
+    since, None when there are none."""
 
     __slots__ = (
+        "deletion_vector",
         "field_ids",
         "file_format",
         "file_path",
@@ -113,6 +147,7 @@ class ManifestDataFile:
         self.file_format = file_format
         self.record_count = record_count
         self.file_size_in_bytes = file_size_in_bytes
+        self.deletion_vector: DeletionVector | None = None
         self.field_ids, self.min_values, self.max_values, self.null_counts = bounds
 
 
@@ -124,12 +159,13 @@ def _with_defaults(fields: list, defaults: list) -> None:
             fields.append(dict(field))
 
 
-def _reader_schema(data: bytes) -> dict:
-    """The file's own schema with the v2-only entry fields defaulted."""
+def _reader_schema(data: bytes, extra_defaults: list = ()) -> dict:
+    """The file's own schema with the v2-only entry fields defaulted, and the
+    `data_file` fields of `extra_defaults`."""
     schema = read_metadata(data).schema
     _with_defaults(schema["fields"], _ENTRY_DEFAULTS)
     data_file = next(f for f in schema["fields"] if f["name"] == "data_file")["type"]
-    _with_defaults(data_file["fields"], _DATA_FILE_DEFAULTS)
+    _with_defaults(data_file["fields"], [*_DATA_FILE_DEFAULTS, *extra_defaults])
     return schema
 
 
@@ -198,10 +234,14 @@ def _data_entries(data: bytes, with_partition: bool, ordinal_types: dict) -> dic
 
 
 def _delete_entries(data: bytes) -> dict:
-    """A delete manifest's entries, with partitions and raw lower/upper bounds."""
-    columns = [*_ENTRY_COLUMNS, _PARTITION_COLUMN, _LOWER, _UPPER]
+    """A delete manifest's entries, with partitions, raw lower/upper bounds and
+    where a deletion vector is."""
+    columns = [
+        *_ENTRY_COLUMNS, _PARTITION_COLUMN, _LOWER, _UPPER, _REFERENCED, _BLOB_OFFSET, _BLOB_SIZE
+    ]
     cols = {name: [] for name in columns}
-    with read_avro(data, columns=columns, reader_schema=_reader_schema(data), max_threads=1) as reader:
+    schema = _reader_schema(data, _DELETE_FILE_DEFAULTS)
+    with read_avro(data, columns=columns, reader_schema=schema, max_threads=1) as reader:
         for morsel in reader:
             for name in columns:
                 cols[name].extend(morsel.column(name).to_pylist())
@@ -211,17 +251,21 @@ def _delete_entries(data: bytes) -> dict:
 
 
 class _Entry:
-    """A live entry: a data file (`data_file`) or a position delete file
-    (`path_bounds`, its file_path column's (lower, upper) bounds or None)."""
+    """A live entry: a data file (`data_file`), a deletion vector (`vector`) or a
+    position delete file (`path_bounds`, its file_path column's (lower, upper)
+    bounds or None)."""
 
-    __slots__ = ("data_file", "partition", "path_bounds", "sequence_number", "spec_id")
+    __slots__ = ("data_file", "partition", "path_bounds", "sequence_number", "spec_id", "vector")
 
-    def __init__(self, sequence_number, spec_id, partition, data_file, path_bounds):
+    def __init__(
+        self, sequence_number, spec_id, partition, data_file=None, path_bounds=None, vector=None
+    ):
         self.sequence_number = sequence_number
         self.spec_id = spec_id
         self.partition = partition
         self.data_file = data_file
         self.path_bounds = path_bounds
+        self.vector = vector
 
 
 def _path_bounds(lower: dict | None, upper: dict | None) -> tuple[bytes, bytes] | None:
@@ -261,12 +305,65 @@ class _DeleteIndex:
         return found
 
 
+def _deletion_vector(identifier: str, manifest_path: str, cols: dict, i: int) -> DeletionVector:
+    """The deletion vector entry `i` of a delete manifest describes."""
+    offset, size = cols[_BLOB_OFFSET][i], cols[_BLOB_SIZE][i]
+    cardinality = cols["data_file.record_count"][i]
+    if (
+        not cols[_REFERENCED][i]
+        or offset is None
+        or offset < 0
+        or size is None
+        or size <= 0
+    ):
+        raise ValueError(
+            f"opteryx-iceberg cannot read {identifier!r}: delete manifest {manifest_path!r} "
+            "holds a deletion vector that does not say which data file it is for, or where "
+            f"it is (data file {cols[_REFERENCED][i]!r}, offset {offset}, size {size}, "
+            f"rows {cardinality})."
+        )
+    return DeletionVector(cols["data_file.file_path"][i], offset, size, cardinality)
+
+
+def _applicable_vector(identifier: str, entry: _Entry, vectors: list[_Entry]) -> DeletionVector | None:
+    """The one of `vectors`, all naming the data file `entry`, that applies to it."""
+    applicable = [v for v in vectors if v.sequence_number >= entry.sequence_number]
+    if not applicable:
+        return None
+    path = entry.data_file.file_path
+    if len(applicable) > 1:
+        raise ValueError(
+            f"opteryx-iceberg cannot read {identifier!r}: data file {path!r} has "
+            f"{len(applicable)} deletion vectors in one snapshot, and the Iceberg spec "
+            "allows one. Which rows are deleted is not known."
+        )
+    (found,) = applicable
+    if (found.spec_id, found.partition) != (entry.spec_id, entry.partition):
+        raise ValueError(
+            f"opteryx-iceberg cannot read {identifier!r}: data file {path!r} has a deletion "
+            "vector filed under a different partition. Whether its rows are deleted is not known."
+        )
+    if found.vector.cardinality > entry.data_file.record_count:
+        raise ValueError(
+            f"opteryx-iceberg cannot read {identifier!r}: data file {path!r} has "
+            f"{entry.data_file.record_count} rows, and its deletion vector "
+            f"{found.vector.cardinality}."
+        )
+    if entry.data_file.file_format != "parquet":
+        raise NotImplementedError(
+            f"opteryx-iceberg cannot read {identifier!r}: it has deleted rows in an "
+            f"{entry.data_file.file_format.upper()} data file, and they are only applied to "
+            "Parquet data files."
+        )
+    return found.vector
+
+
 def _refuse_equality_deletes(identifier: str) -> None:
     raise NotImplementedError(
-        f"opteryx-iceberg (Tier 1, read-only) cannot read {identifier!r}: it "
+        f"opteryx-iceberg cannot read {identifier!r}: it "
         "has merge-on-read equality delete files, and reading it without "
-        "applying them would return deleted rows as live data. Only "
-        "copy-on-write tables are supported."
+        "applying them would return deleted rows as live data. Copy-on-write "
+        "tables and v3 deletion vectors are supported."
     )
 
 
@@ -290,8 +387,8 @@ def plan_data_files(
     """The live data files of `snapshot` (an `opteryx_iceberg.metadata.Snapshot`), read
     through `io` (the table's FileIO). `ordinal_types` maps a field id to the
     DrakenType its column is bound to; bounds of other field ids are None.
-    Raises NotImplementedError when delete files apply - see the module
-    docstring."""
+    A data file with deleted rows carries its deletion vector; raises
+    NotImplementedError when any other delete applies - see the module docstring."""
 
     def fetch(location: str) -> bytes:
         with io.new_input(location).open() as stream:
@@ -320,6 +417,7 @@ def plan_data_files(
 
     data_entries: list[_Entry] = []
     deletes = _DeleteIndex()
+    vectors: dict[str, list[_Entry]] = {}   # by the data file they name
     for manifest, cols in zip(manifests, decoded):
         is_delete_manifest = manifest.content == _MANIFEST_CONTENT_DELETES
         partitions = cols[_PARTITION_COLUMN] if with_partition else None
@@ -347,12 +445,23 @@ def plan_data_files(
                     cols["bounds"][i],
                 )
                 data_entries.append(
-                    _Entry(sequence_number or 0, manifest.spec_id, partition, data_file, None)
+                    _Entry(sequence_number or 0, manifest.spec_id, partition, data_file)
+                )
+            elif (
+                content == _CONTENT_POSITION_DELETES
+                and is_delete_manifest
+                and (cols["data_file.file_format"][i] or "").lower() == _DELETION_VECTOR_FORMAT
+            ):
+                vector = _deletion_vector(identifier, manifest.path, cols, i)
+                vectors.setdefault(cols[_REFERENCED][i], []).append(
+                    _Entry(sequence_number or 0, manifest.spec_id, partition, vector=vector)
                 )
             elif content == _CONTENT_POSITION_DELETES and is_delete_manifest:
                 path_bounds = _path_bounds(cols[_LOWER][i], cols[_UPPER][i])
                 deletes.add(
-                    _Entry(sequence_number or 0, manifest.spec_id, partition, None, path_bounds)
+                    _Entry(
+                        sequence_number or 0, manifest.spec_id, partition, path_bounds=path_bounds
+                    )
                 )
             elif content == _CONTENT_EQUALITY_DELETES and is_delete_manifest:
                 _refuse_equality_deletes(identifier)
@@ -364,12 +473,17 @@ def plan_data_files(
                 )
 
     for entry in data_entries:
+        named = vectors.get(entry.data_file.file_path)
+        if named is not None:
+            entry.data_file.deletion_vector = _applicable_vector(identifier, entry, named)
+            if entry.data_file.deletion_vector is not None:
+                continue
         count = deletes.count_for(entry)
         if count:
             raise NotImplementedError(
-                f"opteryx-iceberg (Tier 1, read-only) cannot read {identifier!r}: it "
+                f"opteryx-iceberg cannot read {identifier!r}: it "
                 f"has merge-on-read delete files ({count} on one data file), and "
                 "reading it without applying them would return deleted rows as live "
-                "data. Only copy-on-write tables are supported."
+                "data. Copy-on-write tables and v3 deletion vectors are supported."
             )
     return [entry.data_file for entry in data_entries]
