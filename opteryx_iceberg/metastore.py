@@ -235,11 +235,17 @@ class IcebergMetastore(Metastore):
         table = self._load_table(identifier)
         # `table.properties` include what the catalog SERVES for that table (a REST
         # load-table `config`, storage credentials). They are what the identity
-        # check needs; which FileIO reads the files is never theirs to choose.
+        # check needs, and the token gs:// files are read with; which FileIO reads
+        # the files is never theirs to choose.
         return IcebergDataset(identifier, table, self._table_io(table), self._access)
 
     def _table_io(self, table) -> IcebergFileIO:
-        return IcebergFileIO(table.properties, self._locations())
+        return IcebergFileIO(
+            table.properties,
+            self._locations(),
+            self.workspace,
+            lambda: table.catalog.load_table(table.identifier).properties,
+        )
 
     def load_view(self, identifier: str):
         # No Iceberg view-spec support in Tier 1. Callers (e.g.

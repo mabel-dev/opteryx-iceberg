@@ -339,6 +339,13 @@ class IcebergDataset(Dataset):
     def metadata(self) -> Any:
         return self._table.metadata
 
+    @property
+    def data_filesystem(self) -> Any:
+        """What opteryx-core must read this table's data files with: a filesystem
+        holding the storage token the catalog vended, or None for the engine's own.
+        opteryx-core asks for it by this name (`OpteryxTable.filesystem`)."""
+        return self._io.data_filesystem
+
     def snapshots(self) -> Iterable[Any]:
         """The full commit history, as IcebergSnapshot (see that class).
 
@@ -487,7 +494,8 @@ class IcebergDataset(Dataset):
         for data_file in plan_data_files(self._io, snapshot, self.identifier, ordinal_types):
             # Data files are read by opteryx-core's scan, not through `self._io`,
             # so the location policy is applied to each one here - under the same
-            # identity, a manifest can name any file a metadata read could.
+            # identity (`data_filesystem`), a manifest can name any file a metadata
+            # read could.
             self._io.policy.check(data_file.file_path)
             vector = data_file.deletion_vector
             yield {

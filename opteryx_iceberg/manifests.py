@@ -280,7 +280,9 @@ class _ManifestCache:
 
     Shared by every table and workspace of the process, so what it returns is only
     ever read, and the caller checks that the table may open the location BEFORE
-    asking: a hit must not reach a file a read would have been refused."""
+    asking: a hit must not reach a file a read would have been refused. That check
+    cannot say what a vended token opens, so what one read is keyed by its workspace
+    (`IcebergFileIO.read_as`)."""
 
     def __init__(self, budget: int):
         self._budget = budget
@@ -476,7 +478,7 @@ def plan_data_files(
     def load(manifest: _Manifest) -> dict:
         io.check(manifest.path)
         is_delete_manifest = manifest.content == _MANIFEST_CONTENT_DELETES
-        key = (manifest.path, None if is_delete_manifest else decoded_as)
+        key = (manifest.path, None if is_delete_manifest else decoded_as, io.read_as)
         cols = _decoded_manifests.get(key)
         if cols is None:
             data = fetch(manifest.path)

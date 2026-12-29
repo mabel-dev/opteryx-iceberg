@@ -17,9 +17,13 @@ connection cache instead of dialling per table.
 
 Credentials and endpoint come from opteryx-core's configuration (the process
 environment / application default credentials), not from the catalog's
-properties. Where the properties name a different S3 endpoint or access key,
-or carry a vended GCS token, the read is refused rather than silently served
-under a different identity.
+properties. Where the properties name a different S3 endpoint or access key, the
+read is refused rather than silently served under a different identity.
+
+A GCS token the catalog vends (`gcs.oauth2.token`) is the exception: the table's
+gs:// files, metadata and data, are read with that token and never with Opteryx's
+credentials (opteryx-core's `VendedGcsFileSystem`). Writes go through a FileIO
+that has only Opteryx's credentials, so to such a table they are refused.
 
 Writes (Tier 2: CREATE TABLE / INSERT) go through the same surface:
 local files directly, S3 and GCS through opteryx_catalog's own FileIO
@@ -27,7 +31,7 @@ local files directly, S3 and GCS through opteryx_catalog's own FileIO
 endpoint and credentials, so a write runs under the identity reads do. The
 same identity check refuses a write the properties expect elsewhere.
 
-Because every read and write runs as Opteryx, a location is opened with
+Because every other read and write runs as Opteryx, a location is opened with
 Opteryx's access, not with the access of whoever wrote the catalog. A TENANT's
 catalog (IcebergMetastore) is therefore held to `TenantLocations`: gs:// and
 s3:// objects only, and none in a bucket the deployment reserves - otherwise a
@@ -50,6 +54,7 @@ from opteryx_catalog.iops.base import FileIO
 from opteryx_catalog.iops.base import InputFile as BaseInputFile
 from opteryx_catalog.iops.base import OutputFile as BaseOutputFile
 
+from opteryx_iceberg.access import WriteRefused
 from opteryx_iceberg.access import storage_refusals_explained
 from opteryx_iceberg.dataset import _reader_path
 
@@ -113,8 +118,32 @@ def _resolve(location: str) -> tuple[str, str]:
     return protocol, f"{protocol}://{remainder}"
 
 
+# The properties a REST catalog vends a GCS token in.
+GCS_TOKEN = "gcs.oauth2.token"
+_GCS_TOKEN_EXPIRY = "gcs.oauth2.token-expires-at"  # milliseconds since the epoch
+
+
+def _vended_gcs_token(properties: dict) -> tuple[str, float | None]:
+    """(token, when it expires in seconds since the epoch, None if not said)."""
+    token = properties.get(GCS_TOKEN)
+    if not token:
+        raise ValueError(
+            "The Iceberg catalog supplied a storage token for this table and then stopped."
+        )
+    expires_at = properties.get(_GCS_TOKEN_EXPIRY)
+    if expires_at in (None, ""):
+        return token, None
+    try:
+        return token, int(expires_at) / 1000
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"The Iceberg catalog supplied a {_GCS_TOKEN_EXPIRY!r} that is not a time."
+        ) from None
+
+
 def _check_identity(protocol: str, filesystem, properties: dict) -> None:
-    """Refuse a read the properties expect under a different identity/endpoint."""
+    """Refuse an access as Opteryx that the properties expect under a different
+    identity/endpoint."""
     if protocol == "s3":
         endpoint = str(properties.get("s3.endpoint") or "").rstrip("/")
         if endpoint and endpoint != filesystem.endpoint:
@@ -130,11 +159,11 @@ def _check_identity(protocol: str, filesystem, properties: dict) -> None:
                 "credentials (AWS_ACCESS_KEY_ID / credential chain). Metadata is read through "
                 "opteryx-core, so the catalog's vended or configured key would be ignored."
             )
-    elif protocol == "gs" and properties.get("gcs.oauth2.token"):
-        raise ValueError(
-            "Iceberg properties carry a vended GCS token (gcs.oauth2.token). Metadata is read "
-            "through opteryx-core with application default credentials, so the vended token "
-            "would be ignored."
+    elif protocol == "gs" and properties.get(GCS_TOKEN):
+        raise WriteRefused(
+            "opteryx-iceberg can read this table but not write to it: its catalog supplies "
+            f"the storage token to use ({GCS_TOKEN}), and writes would use Opteryx's own "
+            "credentials instead."
         )
 
 
@@ -218,17 +247,31 @@ class TenantLocations:
 
 
 class _ObjectReader:
-    """Reads for one set of Iceberg properties, of the locations `policy` admits."""
+    """Reads for one set of Iceberg properties, of the locations `policy` admits.
 
-    def __init__(self, properties: dict, policy):
+    `renew` loads the table again and returns its properties, for a new token when
+    the one in `properties` runs out."""
+
+    def __init__(self, properties: dict, policy, renew=None):
         self._properties = properties
         self.policy = policy
         self._checked: set = set()
+        # what gs:// is read with, if not Opteryx's own credentials
+        self.vended_gcs = None
+        if properties.get(GCS_TOKEN):
+            from opteryx.connectors.io_systems.vended_gcs_filesystem import VendedGcsFileSystem
+
+            self.vended_gcs = VendedGcsFileSystem(
+                *_vended_gcs_token(properties),
+                renew=None if renew is None else lambda: _vended_gcs_token(renew()),
+            )
 
     def _open(self, location: str) -> tuple:
         """(filesystem, path) for `location`, once the policy admits it."""
         self.policy.check(location)
         protocol, path = _resolve(location)
+        if protocol == "gs" and self.vended_gcs is not None:
+            return self.vended_gcs, path
         filesystem = _filesystem(protocol)
         if protocol not in self._checked:
             _check_identity(protocol, filesystem, self._properties)
@@ -364,7 +407,9 @@ class _ObjectWriter:
         self.policy.check(location)
         protocol, path = _resolve(location)
         if protocol != "file" and protocol not in self._checked:
-            _check_identity(protocol, _filesystem(protocol), self.properties)
+            # a GCS check reads the properties alone, so it needs no filesystem
+            filesystem = _filesystem(protocol) if protocol == "s3" else None
+            _check_identity(protocol, filesystem, self.properties)
             self._checked.add(protocol)
         return protocol, path
 
@@ -418,13 +463,25 @@ def keep_files(locations) -> None:
 
 class IcebergFileIO(FileIO):
     """opteryx_catalog's FileIO surface over the same reads, of the
-    locations `policy` admits (`AnyLocation` / `TenantLocations`)."""
+    locations `policy` admits (`AnyLocation` / `TenantLocations`).
 
-    def __init__(self, properties: dict | None, policy):
+    `workspace` is whose table this is, and `renew` is `_ObjectReader`'s."""
+
+    def __init__(self, properties: dict | None, policy, workspace: str | None = None, renew=None):
         self.properties = dict(properties or {})
         self.policy = policy
-        self._reader = _ObjectReader(self.properties, policy)
+        self._reader = _ObjectReader(self.properties, policy, renew)
+        # Who may be answered from a process-wide cache with what this read. A vended
+        # token can open files Opteryx cannot, so what it read is its workspace's
+        # alone; with no workspace to name, this object's alone.
+        self.read_as = None if self.data_filesystem is None else (workspace or object())
         self._writer = _ObjectWriter(self.properties, policy)
+
+    @property
+    def data_filesystem(self):
+        """The opteryx-core filesystem the table's data files must be read with, or
+        None for the engine's own."""
+        return self._reader.vended_gcs
 
     def new_input(self, location: str) -> IcebergInputFile:
         return IcebergInputFile(location, self._reader)

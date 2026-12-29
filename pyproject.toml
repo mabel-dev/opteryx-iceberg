@@ -27,7 +27,7 @@ urls = { "Homepage" = "https://github.com/mabel-dev/opteryx-iceberg" }
 requires-python = ">=3.11"
 dependencies = [
     "opteryx-catalog>=0.4.226",
-    "opteryx-core>=26.12.4084",
+    "opteryx-core>=26.12.4107",
     "requests==2.*",
 ]
 
