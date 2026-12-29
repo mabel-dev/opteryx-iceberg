@@ -35,6 +35,8 @@ from pyiceberg.types import NestedField
 from pyiceberg.types import StringType
 
 from opteryx_iceberg.dataset import _column_type
+from opteryx_iceberg.fileio import AnyLocation
+from opteryx_iceberg.fileio import IcebergFileIO
 from opteryx_iceberg.manifests import plan_data_files
 from opteryx_iceberg.metadata import parse_type
 
@@ -78,7 +80,8 @@ def _ordinal_types(table):
 
 
 def _plan(table, snapshot):
-    return plan_data_files(table.io, snapshot, "n.t", _ordinal_types(table))
+    io = IcebergFileIO({}, AnyLocation())
+    return plan_data_files(io, snapshot, "n.t", _ordinal_types(table))
 
 
 def _summary(data_file):

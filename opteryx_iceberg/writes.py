@@ -1,5 +1,5 @@
-"""Tier 2: CREATE SCHEMA, CREATE TABLE [AS SELECT], INSERT, CREATE OR REPLACE
-TABLE ... AS SELECT and TRUNCATE on an Iceberg table.
+"""Tier 2: CREATE SCHEMA, CREATE TABLE [AS SELECT], INSERT, DELETE, UPDATE, MERGE,
+CREATE OR REPLACE TABLE ... AS SELECT and TRUNCATE on an Iceberg table.
 
 Every file is written by rugo: data files by its Parquet writer (through
 opteryx_catalog's `open_data_file_writer_at`, with the Iceberg field-ids in
@@ -18,22 +18,40 @@ file the parent held as DELETED entries, which is where other engines look for
 what a snapshot removed. A TRUNCATE is the same with nothing added. No data file
 is deleted from storage, so earlier snapshots still read.
 
+DELETE, UPDATE and MERGE are one snapshot too (`merge_files`): the rows to remove as
+deletion vectors, one per data file, and the rows to write as new data files. A data
+file with no row left is removed whole. No data file is rewritten. Deletion vectors
+need format-version 3, so a version 2 table is upgraded by the same commit.
+
 A CREATE TABLE ... AS SELECT is a staged create: the catalog says where the
 table will be, the files are written there, and the one commit that creates the
 table also adds its first snapshot.
 
-Scope: format-version 2, unpartitioned, unsorted tables with default
-properties - what CREATE TABLE here creates. Anything else is refused by name.
+A table is written in its own format version, 2 or 3. Version 3 adds row lineage:
+every row has an id, which no file records. A snapshot claims a range of ids from
+the table's `next-row-id`, the manifest list gives each data manifest the start of
+its share, and a reader counts on from there (`_assign_row_ids`). So an ADDED file
+is written with no `first_row_id`, and an entry copied from an earlier snapshot is
+written with the one it was assigned.
+
+Scope: unpartitioned, unsorted tables with default properties - what CREATE TABLE
+here creates, in format-version 2. Anything else is refused by name.
 """
 
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
 import struct
 import time
 import uuid
+from array import array
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 
 from draken.draken_native import DrakenType
@@ -50,7 +68,8 @@ from opteryx_iceberg.metadata import Table
 
 logger = logging.getLogger(__name__)
 
-FORMAT_VERSION = 2
+# The format version CREATE TABLE makes. Existing tables are written in their own.
+NEW_TABLE_VERSION = 2
 
 # rugo's Parquet writer option that stamps each column's Iceberg field-id into
 # the file's schema - what every Iceberg reader matches columns by.
@@ -208,7 +227,7 @@ def data_file_json(row: dict, physical_by_field_id: dict) -> dict:
     }
 
 
-# ── Avro schemas (Iceberg spec, format-version 2) ────────────────────────────
+# ── Avro schemas (Iceberg spec) ───────────────────────────────────────────────
 
 
 def _int_map(name: str, field_id: int, key_id: int, value_id: int, value_type: str) -> dict:
@@ -326,9 +345,29 @@ MANIFEST_FILE_SCHEMA = {
     ],
 }
 
-# The manifest-list columns carried over verbatim from the parent snapshot's
-# list; `partitions` is the one nested column.
-MANIFEST_FILE_COLUMNS = [field["name"] for field in MANIFEST_FILE_SCHEMA["fields"]]
+
+def _names(schema: dict) -> list[str]:
+    return [field["name"] for field in schema["fields"]]
+
+
+def _data_file_schema(entry_schema: dict) -> dict:
+    return next(f for f in entry_schema["fields"] if f["name"] == "data_file")["type"]
+
+
+MANIFEST_ENTRY_SCHEMA_V3 = copy.deepcopy(MANIFEST_ENTRY_SCHEMA)
+_data_file_schema(MANIFEST_ENTRY_SCHEMA_V3)["fields"] += [
+    _optional("first_row_id", "long", 142),
+    _optional("referenced_data_file", "string", 143),
+    _optional("content_offset", "long", 144),
+    _optional("content_size_in_bytes", "long", 145),
+]
+MANIFEST_FILE_SCHEMA_V3 = {
+    **MANIFEST_FILE_SCHEMA,
+    "fields": [*MANIFEST_FILE_SCHEMA["fields"], _optional("first_row_id", "long", 520)],
+}
+# By format version. Version 2's files must stay as they are: its readers know no other.
+_ENTRY_SCHEMAS = {2: MANIFEST_ENTRY_SCHEMA, 3: MANIFEST_ENTRY_SCHEMA_V3}
+_MANIFEST_FILE_SCHEMAS = {2: MANIFEST_FILE_SCHEMA, 3: MANIFEST_FILE_SCHEMA_V3}
 
 
 def new_snapshot_id() -> int:
@@ -358,10 +397,28 @@ _REFUSED_PROPERTIES = ("write.data.path", "write.object-storage.enabled", "write
 def refuse_unwritable(table) -> None:
     name = table.name
     metadata = table.metadata
-    if metadata.format_version != FORMAT_VERSION:
+    written = table.catalog.written_format_versions
+    if metadata.format_version not in written:
         raise NotImplementedError(
-            f"opteryx-iceberg writes format-version {FORMAT_VERSION} tables only; "
-            f"{name} is format-version {metadata.format_version}."
+            f"opteryx-iceberg writes format-version {' and '.join(map(str, written))} tables only "
+            f"in this kind of catalog; {name} is format-version {metadata.format_version}."
+        )
+    if metadata.format_version >= 3 and metadata.next_row_id is None:
+        raise ValueError(
+            f"Iceberg table metadata: {name} is format-version {metadata.format_version} but has no "
+            "next-row-id, so its new rows cannot be given ids."
+        )
+    if metadata.json.get("encryption-keys") or "encryption.key-id" in metadata.properties:
+        raise NotImplementedError(f"opteryx-iceberg does not write encrypted tables ({name}).")
+    # The engine fills a column an INSERT leaves out with NULL, and hands over no
+    # sign that it did.
+    defaulted = [
+        f["name"] for f in metadata.schema().json["fields"] if f.get("write-default") is not None
+    ]
+    if defaulted:
+        raise NotImplementedError(
+            f"opteryx-iceberg does not write tables whose columns have a default value ({name}: "
+            f"{defaulted})."
         )
     if metadata.partition_spec()["fields"]:
         raise NotImplementedError(f"opteryx-iceberg does not write partitioned tables ({name}).")
@@ -481,102 +538,164 @@ def _parent_manifest_files(table, parent, io) -> list[dict]:
     if parent is None:
         return []
     rows = []
+    schema = _MANIFEST_FILE_SCHEMAS[table.metadata.format_version]
+    names = _names(schema)
     data = _ObjectReader(io.properties, io.policy).read(parent.manifest_list)
-    with read_avro(data, columns=MANIFEST_FILE_COLUMNS, reader_schema=MANIFEST_FILE_SCHEMA, max_threads=1) as reader:
+    with read_avro(data, columns=names, reader_schema=schema, max_threads=1) as reader:
         for morsel in reader:
-            columns = [morsel.column(name).to_pylist() for name in MANIFEST_FILE_COLUMNS]
-            rows.extend(dict(zip(MANIFEST_FILE_COLUMNS, row)) for row in zip(*columns))
+            columns = [morsel.column(name).to_pylist() for name in names]
+            rows.extend(dict(zip(names, row)) for row in zip(*columns))
     return [row for row in rows if row["added_files_count"] or row["existing_files_count"]]
 
 
-_DATA_FILE_FIELDS = [
-    field["name"]
-    for field in next(f for f in MANIFEST_ENTRY_SCHEMA["fields"] if f["name"] == "data_file")["type"]["fields"]
-]
+# manifest entry status
+_EXISTING = 0
+_ADDED = 1
+_DELETED = 2
+# what a manifest lists
+_DATA = 0
+_DELETES = 1
 
 
-def _live_entries(table, manifests: list[dict], io) -> list[tuple]:
-    """(sequence number, file sequence number, data_file) of every live data file
-    in `manifests`, for a commit that removes them all."""
-    from rugo.avro import read_avro
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    """A manifest entry. The snapshot id and sequence numbers of one read from a
+    manifest are filled in; an ADDED one to be written leaves the numbers None, for
+    readers to inherit from the manifest."""
 
-    from opteryx_iceberg.fileio import _ObjectReader
-    from opteryx_iceberg.manifests import _reader_schema
+    status: int
+    data_file: dict
+    snapshot_id: int | None = None
+    sequence_number: int | None = None
+    file_sequence_number: int | None = None
 
+
+def _live_entries(table, manifests: list[dict], io) -> list[list[_Entry]]:
+    """The live entries of each of `manifests`, as EXISTING ones, for a commit that
+    removes some or all of them."""
     name = table.name
-    if any(manifest["content"] != 0 for manifest in manifests):
-        raise NotImplementedError(
-            f"opteryx-iceberg cannot replace the contents of {name}: it has merge-on-read delete files."
-        )
     if any(manifest["partition_spec_id"] != table.metadata.default_spec_id for manifest in manifests):
         raise NotImplementedError(
             f"opteryx-iceberg cannot replace the contents of {name}: it holds files written "
             "under an earlier partition spec."
         )
-    reader = _ObjectReader(io.properties, io.policy)
-    columns = ["status", "sequence_number", "file_sequence_number", "data_file"]
+    if not manifests:
+        return []
+    with ThreadPoolExecutor() as pool:
+        return list(pool.map(lambda manifest: _entries_of(table, manifest, io), manifests))
+
+
+def _entries_of(table, manifest: dict, io) -> list[_Entry]:
+    from rugo.avro import read_avro
+
+    from opteryx_iceberg.fileio import _ObjectReader
+    from opteryx_iceberg.manifests import _reader_schema
+
+    fields = _names(_data_file_schema(_ENTRY_SCHEMAS[table.metadata.format_version]))
+    columns = ["status", "snapshot_id", "sequence_number", "file_sequence_number", "data_file"]
+    data = _ObjectReader(io.properties, io.policy).read(manifest["manifest_path"])
+    schema = _reader_schema(data)
+    if not any(field["name"] == "file_sequence_number" for field in schema["fields"]):
+        # a v1 manifest, in a table since upgraded to v2
+        schema["fields"].append(_optional("file_sequence_number", "long", 4))
+    next_row_id = manifest.get("first_row_id")
     live = []
-    for manifest in manifests:
-        data = reader.read(manifest["manifest_path"])
-        schema = _reader_schema(data)
-        if not any(field["name"] == "file_sequence_number" for field in schema["fields"]):
-            # a v1 manifest, in a table since upgraded to v2
-            schema["fields"].append(_optional("file_sequence_number", "long", 4))
-        with read_avro(data, columns=columns, reader_schema=schema, max_threads=1) as entries:
-            for morsel in entries:
-                values = [morsel.column(column).to_pylist() for column in columns]
-                for status, sequence, file_sequence, text in zip(*values):
-                    if status == _DELETED:
-                        continue
-                    # Null means inherited from the manifest, for an ADDED entry.
-                    if status == _ADDED or manifest["sequence_number"] == 0:
-                        inherited = manifest["sequence_number"]
-                        sequence = inherited if sequence is None else sequence
-                        file_sequence = inherited if file_sequence is None else file_sequence
-                    data_file = json.loads(text)
-                    live.append(
-                        (sequence, file_sequence, {key: data_file.get(key) for key in _DATA_FILE_FIELDS})
-                    )
+    with read_avro(data, columns=columns, reader_schema=schema, max_threads=1) as reader:
+        for morsel in reader:
+            values = [morsel.column(column).to_pylist() for column in columns]
+            for status, snapshot_id, sequence, file_sequence, text in zip(*values):
+                if status == _DELETED:
+                    continue
+                # Null means inherited from the manifest, for an ADDED entry.
+                if snapshot_id is None:
+                    snapshot_id = manifest["added_snapshot_id"]
+                if status == _ADDED or manifest["sequence_number"] == 0:
+                    inherited = manifest["sequence_number"]
+                    sequence = inherited if sequence is None else sequence
+                    file_sequence = inherited if file_sequence is None else file_sequence
+                data_file = json.loads(text)
+                data_file = {key: data_file.get(key) for key in fields}
+                if manifest["content"] != _DATA:
+                    if data_file["file_format"].lower() != "puffin":
+                        raise NotImplementedError(
+                            f"opteryx-iceberg cannot replace or change the rows of {table.name}: it "
+                            "has merge-on-read delete files that are not deletion vectors."
+                        )
+                elif next_row_id is not None and data_file["first_row_id"] is None:
+                    # inherited, and to be written down once the entry is not ADDED
+                    data_file["first_row_id"] = next_row_id
+                    next_row_id += data_file["record_count"]
+                live.append(_Entry(_EXISTING, data_file, snapshot_id, sequence, file_sequence))
     return live
 
 
-_ADDED = 1
-_DELETED = 2
+def _assign_row_ids(manifests: list[dict], next_row_id: int) -> int:
+    """Give each data manifest without a `first_row_id` one, from `next_row_id` on;
+    returns the first id still free. A manifest keeps the one it has. One carried
+    from before the table was upgraded to version 3 has none, so the first commit
+    after the upgrade is what gives its rows ids. Delete manifests never have one."""
+    for manifest in manifests:
+        if manifest["content"] == _DATA and manifest["first_row_id"] is None:
+            manifest["first_row_id"] = next_row_id
+            next_row_id += manifest["added_rows_count"] + manifest["existing_rows_count"]
+    return next_row_id
 
 
-def _summary(parent, added: list[dict], removed: list[dict], replaces: bool) -> dict:
-    """`added` / `removed` are the data_file records the snapshot adds / removes."""
-    def tally(data_files):
-        return (
-            len(data_files),
-            sum(data_file["record_count"] for data_file in data_files),
-            sum(data_file["file_size_in_bytes"] for data_file in data_files),
-        )
+def _summary(parent, manifests: list[tuple[int, list[_Entry]]], replaces: bool, other_deletes: bool) -> dict:
+    """The snapshot summary of a commit that writes `manifests`, (content, entries).
+    `other_deletes` is whether the table keeps delete files this commit does not touch."""
 
-    files, records, size = tally(added)
+    def tally(content, status):
+        files = [
+            entry.data_file
+            for held, entries in manifests
+            for entry in entries
+            if held == content and entry.status == status
+        ]
+        # a vector is counted by its own size, not that of the file it is in
+        size = "file_size_in_bytes" if content == _DATA else "content_size_in_bytes"
+        return len(files), sum(f["record_count"] for f in files), sum(f[size] for f in files)
+
+    added, gone = tally(_DATA, _ADDED), tally(_DATA, _DELETED)
+    vectors, gone_vectors = tally(_DELETES, _ADDED), tally(_DELETES, _DELETED)
     counters = {}
-    if added or not removed:
-        counters |= {"added-data-files": files, "added-records": records, "added-files-size": size}
-    if removed:
-        gone_files, gone_records, gone_size = tally(removed)
-        counters |= {
-            "deleted-data-files": gone_files,
-            "deleted-records": gone_records,
-            "removed-files-size": gone_size,
-        }
+    if added[0] or not (gone[0] or vectors[0] or gone_vectors[0]):
+        counters |= {"added-data-files": added[0], "added-records": added[1]}
+    if gone[0]:
+        counters |= {"deleted-data-files": gone[0], "deleted-records": gone[1]}
+    if vectors[0]:
+        counters |= {"added-delete-files": vectors[0], "added-dvs": vectors[0]}
+        counters["added-position-deletes"] = vectors[1]
+    if gone_vectors[0]:
+        counters |= {"removed-delete-files": gone_vectors[0], "removed-dvs": gone_vectors[0]}
+        counters["removed-position-deletes"] = gone_vectors[1]
+    if "added-data-files" in counters or vectors[0]:
+        counters["added-files-size"] = added[2] + vectors[2]
+    if gone[0] or gone_vectors[0]:
+        counters["removed-files-size"] = gone[2] + gone_vectors[2]
+
     previous = {} if parent is None else parent.summary
-    for total, count in (
-        ("total-data-files", files),
-        ("total-records", records),
-        ("total-files-size", size),
+    for total, written, change in (
+        ("total-data-files", added[0], added[0] - gone[0]),
+        ("total-records", added[1], added[1] - gone[1]),
+        ("total-files-size", added[2] + vectors[2], added[2] + vectors[2] - gone[2] - gone_vectors[2]),
+        ("total-delete-files", vectors[0], vectors[0] - gone_vectors[0]),
+        ("total-position-deletes", vectors[1], vectors[1] - gone_vectors[1]),
+        ("total-equality-deletes", 0, 0),
     ):
-        if parent is None or replaces:
-            counters[total] = count
+        of_deletes = "delete" in total
+        if parent is None or replaces or (of_deletes and total not in previous and not other_deletes):
+            count = written  # nothing but what this commit writes
         elif total in previous:
-            counters[total] = int(previous[total]) + count
+            count = int(previous[total]) + change
+        else:
+            continue  # an earlier writer left it out: not known
+        if count or total in previous or not of_deletes:
+            counters[total] = count
+
     operation = "append"
-    if removed:
-        operation = "overwrite" if added else "delete"
+    if gone[0] or vectors[0] or gone_vectors[0]:
+        operation = "overwrite" if added[0] else "delete"
     return {"operation": operation, **{key: str(value) for key, value in counters.items()}}
 
 
@@ -614,72 +733,114 @@ class _StagedSnapshot:
         stream.close()
         self.written.append(path)
 
-    def _write_manifest(self, status: int, entries: list[tuple]) -> dict:
-        """Write one data manifest of `entries` (as `_live_entries` returns them),
-        all with `status`; returns its manifest-list row."""
+    def write_vectors(self, positions: dict[str, array]) -> list[_Entry]:
+        """Write one Puffin file of deletion vectors, {data file: deleted positions};
+        returns the entries that add them."""
+        from opteryx_iceberg.puffin import deletion_vector_file
+
+        data, places = deletion_vector_file(positions)
+        path = f"{self._location}/data/{self._token}-deletes.puffin"
+        self._write(path, data)
+        return [
+            _Entry(
+                _ADDED,
+                dict.fromkeys(_names(_data_file_schema(MANIFEST_ENTRY_SCHEMA_V3)))
+                | {
+                    "content": 1,  # position deletes
+                    "file_path": path,
+                    "file_format": "PUFFIN",
+                    "partition": {},
+                    "record_count": len(positions[location]),
+                    "file_size_in_bytes": len(data),
+                    "referenced_data_file": location,
+                    "content_offset": offset,
+                    "content_size_in_bytes": size,
+                },
+            )
+            for location, (offset, size) in places.items()
+        ]
+
+    def _write_manifest(self, content: int, entries: list[_Entry]) -> dict:
+        """Write one manifest of `entries`; returns its manifest-list row."""
         table = self._table
+        version = table.metadata.format_version
         path = f"{self._location}/metadata/{self._token}-m{len(self.written)}.avro"
         data = write_avro_file(
-            MANIFEST_ENTRY_SCHEMA,
+            _ENTRY_SCHEMAS[version],
             {
                 "schema": table_schema_json(table),
                 "schema-id": str(table.metadata.current_schema_id),
                 "partition-spec": partition_spec_json(table),
                 "partition-spec-id": str(table.metadata.default_spec_id),
-                "format-version": str(FORMAT_VERSION),
-                "content": "data",
+                "format-version": str(version),
+                "content": "data" if content == _DATA else "deletes",
             },
             {
-                "status": (DrakenType.INT32, [status] * len(entries)),
-                "snapshot_id": (DrakenType.INT64, [self.snapshot_id] * len(entries)),
-                "sequence_number": (DrakenType.INT64, [entry[0] for entry in entries]),
-                "file_sequence_number": (DrakenType.INT64, [entry[1] for entry in entries]),
-                "data_file": (None, [json.dumps(entry[2]) for entry in entries]),
+                "status": (DrakenType.INT32, [entry.status for entry in entries]),
+                # the snapshot that added the file, or that removed it
+                "snapshot_id": (
+                    DrakenType.INT64,
+                    [e.snapshot_id if e.status == _EXISTING else self.snapshot_id for e in entries],
+                ),
+                "sequence_number": (DrakenType.INT64, [entry.sequence_number for entry in entries]),
+                "file_sequence_number": (
+                    DrakenType.INT64,
+                    [entry.file_sequence_number for entry in entries],
+                ),
+                "data_file": (None, [json.dumps(entry.data_file) for entry in entries]),
             },
         )
         self._write(path, data)
-        files, rows = len(entries), sum(entry[2]["record_count"] for entry in entries)
-        added = status == _ADDED
+        files = {
+            status: [e.data_file["record_count"] for e in entries if e.status == status]
+            for status in (_ADDED, _EXISTING, _DELETED)
+        }
+        kept = [entry.sequence_number for entry in entries if entry.status == _EXISTING]
         return {
             "manifest_path": path,
             "manifest_length": len(data),
             "partition_spec_id": table.metadata.default_spec_id,
-            "content": 0,
+            "content": content,
             "sequence_number": self.sequence_number,
-            "min_sequence_number": self.sequence_number,
+            "min_sequence_number": min([self.sequence_number, *kept]),
             "added_snapshot_id": self.snapshot_id,
-            "added_files_count": files if added else 0,
-            "existing_files_count": 0,
-            "deleted_files_count": 0 if added else files,
-            "added_rows_count": rows if added else 0,
-            "existing_rows_count": 0,
-            "deleted_rows_count": 0 if added else rows,
+            "added_files_count": len(files[_ADDED]),
+            "existing_files_count": len(files[_EXISTING]),
+            "deleted_files_count": len(files[_DELETED]),
+            "added_rows_count": sum(files[_ADDED]),
+            "existing_rows_count": sum(files[_EXISTING]),
+            "deleted_rows_count": sum(files[_DELETED]),
             "partitions": "[]",
             "key_metadata": None,
+            "first_row_id": None,
         }
 
-    def write(self, parent, added: list[dict], removed: list[tuple], carried: list[dict], replaces: bool):
-        manifests = []
-        if added or not removed:
-            manifests.append(self._write_manifest(_ADDED, [(None, None, row) for row in added]))
-        if removed:
-            manifests.append(self._write_manifest(_DELETED, removed))
-        manifests.extend(carried)
+    def write(self, parent, new: list[tuple[int, list[_Entry]]], carried: list[dict], summary: dict):
+        """Write the manifests `new`, (content, entries), and the manifest list naming
+        them and `carried`, the parent's manifests kept as they are."""
+        metadata = self._table.metadata
+        manifests = [self._write_manifest(content, entries) for content, entries in new]
+        manifests += carried
+        first_row_id = added_rows = None
+        if metadata.format_version >= 3:
+            first_row_id = metadata.next_row_id
+            added_rows = _assign_row_ids(manifests, first_row_id) - first_row_id
+        schema = _MANIFEST_FILE_SCHEMAS[metadata.format_version]
         list_path = f"{self._location}/metadata/snap-{self.snapshot_id}-1-{self._token}.avro"
         parent_id = None if parent is None else parent.snapshot_id
         self._write(
             list_path,
             write_avro_file(
-                MANIFEST_FILE_SCHEMA,
+                schema,
                 {
                     "snapshot-id": str(self.snapshot_id),
                     "parent-snapshot-id": "null" if parent_id is None else str(parent_id),
                     "sequence-number": str(self.sequence_number),
-                    "format-version": str(FORMAT_VERSION),
+                    "format-version": str(metadata.format_version),
                 },
                 {
                     name: (_MANIFEST_FILE_TYPES[name], [row[name] for row in manifests])
-                    for name in MANIFEST_FILE_COLUMNS
+                    for name in _names(schema)
                 },
             ),
         )
@@ -689,8 +850,10 @@ class _StagedSnapshot:
             sequence_number=self.sequence_number,
             timestamp_ms=now_ms(),
             manifest_list=list_path,
-            summary=_summary(parent, added, [entry[2] for entry in removed], replaces),
-            schema_id=self._table.metadata.current_schema_id,
+            summary=summary,
+            schema_id=metadata.current_schema_id,
+            first_row_id=first_row_id,
+            added_rows=added_rows,
         )
 
     def updates(self) -> list[dict]:
@@ -765,22 +928,51 @@ def _publish(table, staged: _StagedSnapshot, data_files: list[str], commit):
         return table
 
 
+def _added(table, rows: list[dict]) -> list[_Entry]:
+    """The entries that add the engine's written files."""
+    physical = _physical_by_field_id(table)
+    return [_Entry(_ADDED, data_file_json(row, physical)) for row in rows]
+
+
 def _commit_snapshot(table, io, rows: list[dict], statement: str, replaces: bool):
     """One snapshot on `main`: `rows` added to the parent's files, or in place of
     them when `replaces`."""
-    from opteryx_catalog.exceptions import SnapshotRaceError
-
     parent = table.metadata.current_snapshot()
     carried = _parent_manifest_files(table, parent, io)
-    removed = []
+    new = []
     if replaces:
-        removed, carried = _live_entries(table, carried, io), []
-        if not rows and not removed:
+        held = {_DATA: [], _DELETES: []}
+        for manifest, entries in zip(carried, _live_entries(table, carried, io), strict=True):
+            held[manifest["content"]] += [replace(entry, status=_DELETED) for entry in entries]
+        new = [(content, entries) for content, entries in held.items() if entries]
+        carried = []
+        if not rows and not new:
             return table  # already empty
-    physical = _physical_by_field_id(table)
+    if rows or not new:
+        new.insert(0, (_DATA, _added(table, rows)))
+    keeps_deletes = any(manifest["content"] == _DELETES for manifest in carried)
+    summary = _summary(parent, new, replaces, keeps_deletes)
     staged = _StagedSnapshot(table, io)
+    return _commit_staged(table, staged, parent, new, carried, summary, rows, statement)
+
+
+def _commit_staged(
+    table,
+    staged: _StagedSnapshot,
+    parent,
+    new: list[tuple[int, list[_Entry]]],
+    carried: list[dict],
+    summary: dict,
+    rows: list[dict],
+    statement: str,
+    first: tuple[dict, ...] = (),
+):
+    """Write `staged`'s metadata and commit it to `main`, after the updates `first`;
+    returns the table after the commit."""
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
     try:
-        staged.write(parent, [data_file_json(row, physical) for row in rows], removed, carried, replaces)
+        staged.write(parent, new, carried, summary)
     except BaseException:
         staged.discard()
         raise
@@ -794,7 +986,7 @@ def _commit_snapshot(table, io, rows: list[dict], statement: str, replaces: bool
             table,
             staged,
             [row["file_path"] for row in rows],
-            lambda: table.catalog.commit(table, [expected], staged.updates()),
+            lambda: table.catalog.commit(table, [expected], [*first, *staged.updates()]),
         )
     except CommitConflict as exc:
         # A 409 is a lost race only if the branch moved. Otherwise the service
@@ -852,6 +1044,147 @@ def truncate_table(table, io):
     return _commit_snapshot(table, io, [], "TRUNCATE", replaces=True)
 
 
+# ── DELETE, UPDATE and MERGE ──────────────────────────────────────────────────
+
+# The format version deletion vectors came in with.
+_VECTORS_VERSION = 3
+
+
+def _with_vectors(table) -> tuple[Table, tuple[dict, ...]]:
+    """`table` as it must be to hold deletion vectors, and the updates that make it so:
+    a version 2 table is upgraded, which its existing files and snapshots need no
+    change for."""
+    metadata = table.metadata
+    if _VECTORS_VERSION not in table.catalog.written_format_versions:
+        raise NotImplementedError(
+            f"opteryx-iceberg cannot DELETE, UPDATE or MERGE rows of {table.name}: that needs a "
+            f"format-version {_VECTORS_VERSION} table, which it writes through a REST catalog only."
+        )
+    if metadata.format_version >= _VECTORS_VERSION:
+        return table, ()
+    upgraded = Metadata({**metadata.json, "format-version": _VECTORS_VERSION, "next-row-id": 0})
+    update = {"action": "upgrade-format-version", "format-version": _VECTORS_VERSION}
+    return replace(table, metadata=upgraded), (update,)
+
+
+def merge_files(
+    table,
+    io,
+    manifest: bytes,
+    positions: dict[str, list[int]],
+    statement: str,
+    read_vectors: Callable[[list[dict]], dict],
+):
+    """Commit, as one snapshot, the engine's written files and the removal of the rows
+    at `positions`, {data file: row positions}; returns the table after the commit.
+    Data files are named as the engine reads them. `read_vectors` reads the deletion vectors of the
+    manifest rows it is given (`IcebergDataset.delete_vectors_for`).
+
+    The engine read the table before this one was loaded, so what it read may no longer
+    be there. It only names rows that were live, in files that were there: a file that
+    has gone, or a row already deleted, means another commit won, and committing would
+    leave the row that one wrote beside the row this one did. Both are a lost race."""
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
+    from opteryx_iceberg.dataset import _reader_path
+
+    refuse_unwritable(table)
+    rows = _manifest_rows(table, manifest, statement)
+    positions = {path: found for path, found in positions.items() if len(found)}
+    if not positions:
+        # rows to add and none to remove needs no deletion vector
+        return _commit_snapshot(table, io, rows, statement, replaces=False)
+    table, upgrade = _with_vectors(table)
+    parent = table.metadata.current_snapshot()
+    listed = _parent_manifest_files(table, parent, io)
+    held = list(zip(listed, _live_entries(table, listed, io), strict=True))
+
+    files, vectors = {}, {}
+    for listing, entries in held:
+        for entry in entries:
+            data_file = entry.data_file
+            if listing["content"] == _DATA:
+                files[data_file["file_path"]] = data_file
+            elif vectors.setdefault(data_file["referenced_data_file"], data_file) is not data_file:
+                raise ValueError(
+                    f"Iceberg table {table.name} has two deletion vectors for "
+                    f"{data_file['referenced_data_file']}, so which rows are deleted is not known."
+                )
+    locations = {_reader_path(location): location for location in files}
+    gone = [path for path in positions if path not in locations]
+    if gone:
+        raise SnapshotRaceError(
+            f"Iceberg table {table.name} moved on during this {statement}: {gone[0]} is no longer "
+            "one of its files."
+        )
+    positions = {locations[path]: found for path, found in positions.items()}
+    for location in positions:
+        if files[location]["file_format"].lower() != "parquet":
+            raise NotImplementedError(
+                f"opteryx-iceberg cannot {statement} rows of {table.name}: {location} is not a "
+                "Parquet file, and deleted rows are only read from those."
+            )
+
+    before = read_vectors(
+        [
+            {
+                "file_path": location,
+                "delete_file_path": vectors[location]["file_path"],
+                "delete_content_offset": vectors[location]["content_offset"],
+                "delete_content_size": vectors[location]["content_size_in_bytes"],
+                "deleted_record_count": vectors[location]["record_count"],
+            }
+            for location in positions
+            if location in vectors
+        ]
+    )
+    emptied, deleted = set(), {}
+    for location, found in positions.items():
+        new, old = set(found), set(before.get(location, ()))
+        count = files[location]["record_count"]
+        if min(new) < 0 or max(new) >= count:
+            raise ValueError(
+                f"Iceberg {statement}: a row position is outside {location}, which has {count} rows."
+            )
+        if new & old:
+            raise SnapshotRaceError(
+                f"Iceberg table {table.name} moved on during this {statement}: another commit "
+                f"changed {len(new & old)} of the same rows."
+            )
+        if len(new) + len(old) == count:
+            emptied.add(location)
+        else:
+            deleted[location] = array("I", sorted(new | old))
+
+    staged = _StagedSnapshot(table, io)
+    try:
+        new_vectors = staged.write_vectors(deleted) if deleted else []
+    except BaseException:
+        staged.discard()
+        raise
+    new, carried, keeps_deletes = [], [], False
+    if rows:
+        new.append((_DATA, _added(table, rows)))
+    if new_vectors:
+        new.append((_DELETES, new_vectors))
+    for listing, entries in held:
+        # A manifest that names a removed file, or a vector this commit replaces or no
+        # longer needs, is written again without it; any other is carried as it is.
+        content = listing["content"]
+        named, dropped = ("file_path", emptied) if content == _DATA else ("referenced_data_file", positions)
+        after = [
+            replace(entry, status=_DELETED) if entry.data_file[named] in dropped else entry
+            for entry in entries
+        ]
+        if after == entries:
+            carried.append(listing)
+        else:
+            new.append((content, after))
+        keeps_deletes |= content == _DELETES and any(entry.status == _EXISTING for entry in after)
+    summary = _summary(parent, new, False, keeps_deletes)
+    return _commit_staged(table, staged, parent, new, carried, summary, rows, statement, upgrade)
+
+
 # ── CREATE TABLE ... AS SELECT ────────────────────────────────────────────────
 
 
@@ -874,7 +1207,7 @@ def stage_create(catalog, identifier: tuple, schema: Any) -> Table:
     table = catalog.create_table(
         identifier,
         iceberg_schema(schema),
-        {"format-version": str(FORMAT_VERSION)},
+        {"format-version": str(NEW_TABLE_VERSION)},
         stage=True,
     )
     refuse_unwritable(table)
@@ -905,12 +1238,12 @@ def create_with_files(table: Table, io, manifest: bytes) -> Table:
     from opteryx_catalog.exceptions import DatasetAlreadyExists
 
     rows = _manifest_rows(table, manifest, "CREATE TABLE AS")
-    physical = _physical_by_field_id(table)
     staged = _StagedSnapshot(table, io)
     updates = _create_updates(table.metadata)
     try:
         if rows:
-            staged.write(None, [data_file_json(row, physical) for row in rows], [], [], False)
+            new = [(_DATA, _added(table, rows))]
+            staged.write(None, new, [], _summary(None, new, False, False))
             updates += staged.updates()
     except BaseException:
         staged.discard()
@@ -946,6 +1279,7 @@ _MANIFEST_FILE_TYPES = {
     "deleted_rows_count": DrakenType.INT64,
     "partitions": None,
     "key_metadata": DrakenType.VARBINARY,
+    "first_row_id": DrakenType.INT64,
 }
 
 

@@ -66,12 +66,29 @@ wait_for() {
     return 1
 }
 
+# quay.io drops a download now and then (2 of 15 CI runs, 2026-12-28/29).
+pull() {
+    for attempt in 1 2 3; do
+        if docker pull "$1"; then
+            return 0
+        fi
+        echo "WARNING: pull $attempt of 3 failed: $1" >&2
+        sleep $((attempt * 5))
+    done
+    echo "ERROR: could not pull $1" >&2
+    return 1
+}
+
 up() {
     : "${LAKEKEEPER_URI:?load scripts/lakekeeper.env first}"
     : "${LAKEKEEPER_WAREHOUSE:?}" "${LAKEKEEPER_DEFAULT_WAREHOUSE:?}" "${LAKEKEEPER_BUCKET:?}"
     : "${LAKEKEEPER_ENDPOINT_MISMATCH_WAREHOUSE:?}" "${LAKEKEEPER_STS_WAREHOUSE:?}"
     : "${AWS_S3_ENDPOINT:?}"
     : "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}" "${AWS_REGION:?}"
+
+    pull "$POSTGRES_IMAGE"
+    pull "$SILO_IMAGE"
+    pull "$LAKEKEEPER_IMAGE"
 
     docker run -d --name "$DB" --network host \
         -e POSTGRES_PASSWORD="$PG_PASSWORD" \

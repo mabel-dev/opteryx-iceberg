@@ -65,6 +65,8 @@ def _translated():
 class PyIcebergCatalog:
     # what a REST service offers; these catalogs are not services
     endpoints = None
+    # pyiceberg writes the metadata.json of these catalogs, and not version 3's
+    written_format_versions = (2,)
 
     def __init__(self, catalog):
         self._catalog = catalog

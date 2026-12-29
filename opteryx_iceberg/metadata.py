@@ -150,6 +150,10 @@ class Snapshot:
     manifest_list: str
     schema_id: int | None
     summary: dict
+    # Row lineage (format version 3): the first row id this snapshot assigned, and
+    # how many it assigned. None for a snapshot of an earlier version.
+    first_row_id: int | None = None
+    added_rows: int | None = None
 
     @classmethod
     def from_json(cls, json: dict) -> Snapshot:
@@ -166,6 +170,8 @@ class Snapshot:
             manifest_list=json["manifest-list"],
             schema_id=json.get("schema-id"),
             summary=json.get("summary") or {},
+            first_row_id=json.get("first-row-id"),
+            added_rows=json.get("added-rows"),
         )
 
     def to_json(self) -> dict:
@@ -179,6 +185,9 @@ class Snapshot:
         }
         if self.parent_snapshot_id is not None:
             json["parent-snapshot-id"] = self.parent_snapshot_id
+        if self.first_row_id is not None:
+            json["first-row-id"] = self.first_row_id
+            json["added-rows"] = self.added_rows
         return json
 
 
@@ -230,6 +239,8 @@ class Metadata:
         self.last_updated_ms: int | None = json.get("last-updated-ms")
         self.default_sort_order_id: int = json.get("default-sort-order-id", 0)
         self.last_sequence_number: int = json.get("last-sequence-number", 0)
+        # The first row id not yet assigned; required from version 3, absent before.
+        self.next_row_id: int | None = json.get("next-row-id")
         # -1 is how older writers spell "no snapshot"
         current = json.get("current-snapshot-id")
         self.current_snapshot_id: int | None = None if current == -1 else current

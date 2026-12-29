@@ -88,6 +88,9 @@ _EXPIRED = (401, 419)
 
 
 class RestCatalog:
+    # the format versions a table may have for this package to commit to it here
+    written_format_versions = (2, 3)
+
     def __init__(self, properties: dict, tenant: bool):
         """A `tenant`'s catalog is reached only at public https addresses, with no
         redirects (opteryx_iceberg.egress); an operator's may be private."""

@@ -36,6 +36,10 @@ schema, with the v2-only fields added as defaults where the file lacks them
 (`content` 0 = DATA, sequence numbers 0 in the list, null in the entry) -
 what the Iceberg spec says those fields are in v1.
 
+Decoded manifests are cached for the life of the process (`_ManifestCache`): a
+manifest is written once and carried from snapshot to snapshot, so planning the
+snapshot after a commit reads its manifest list and the manifests it added.
+
 Manifest lists are always planned here, locally. A REST catalog configured for
 server-side scan planning is not consulted for a plan.
 """
@@ -44,7 +48,10 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from sys import getsizeof
 from typing import Any
 
 from opteryx.compiled.planner.native_manifest import iceberg_bounds
@@ -250,6 +257,63 @@ def _delete_entries(data: bytes) -> dict:
     return cols
 
 
+def _resident_bytes(cols: dict) -> int:
+    """About what a decoded manifest holds in memory. The elements of a bounds list are
+    counted at an int's size, not visited: there is one per file, column and bound."""
+    total = 0
+    for name, values in cols.items():
+        total += getsizeof(values)
+        if name == "bounds":
+            for lists in values:
+                total += getsizeof(lists) + sum(getsizeof(x) + 32 * len(x) for x in lists)
+        elif name in (_LOWER, _UPPER):  # a delete manifest's, {field id: bytes} or None
+            for bounds in values:
+                total += getsizeof(bounds)
+                total += sum(getsizeof(b) for b in (bounds or {}).values())
+        else:
+            total += sum(map(getsizeof, values))
+    return total
+
+
+class _ManifestCache:
+    """Decoded manifests, least recently used out first, within `budget` bytes.
+
+    Shared by every table and workspace of the process, so what it returns is only
+    ever read, and the caller checks that the table may open the location BEFORE
+    asking: a hit must not reach a file a read would have been refused."""
+
+    def __init__(self, budget: int):
+        self._budget = budget
+        self._entries: OrderedDict = OrderedDict()  # key -> (columns, bytes)
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> dict | None:
+        with self._lock:
+            found = self._entries.get(key)
+            if found is None:
+                return None
+            self._entries.move_to_end(key)
+            return found[0]
+
+    def put(self, key: tuple, cols: dict) -> None:
+        size = _resident_bytes(cols)
+        if size > self._budget:
+            return  # served, never cached: one manifest would evict all the others
+        with self._lock:
+            if key in self._entries:
+                return  # another query decoded it meanwhile
+            self._entries[key] = (cols, size)
+            self._bytes += size
+            while self._bytes > self._budget:
+                _, (_, evicted) = self._entries.popitem(last=False)
+                self._bytes -= evicted
+
+
+# The budget opteryx-core gives its own decoded manifests.
+_decoded_manifests = _ManifestCache(128 * 1024 * 1024)
+
+
 class _Entry:
     """A live entry: a data file (`data_file`), a deletion vector (`vector`) or a
     position delete file (`path_bounds`, its file_path column's (lower, upper)
@@ -385,7 +449,7 @@ def plan_data_files(
     io: Any, snapshot: Any, identifier: str, ordinal_types: dict
 ) -> list[ManifestDataFile]:
     """The live data files of `snapshot` (an `opteryx_iceberg.metadata.Snapshot`), read
-    through `io` (the table's FileIO). `ordinal_types` maps a field id to the
+    through `io` (the table's IcebergFileIO). `ordinal_types` maps a field id to the
     DrakenType its column is bound to; bounds of other field ids are None.
     A data file with deleted rows carries its deletion vector; raises
     NotImplementedError when any other delete applies - see the module docstring."""
@@ -406,11 +470,22 @@ def plan_data_files(
     # when a delete manifest is open.
     with_partition = any(m.content == _MANIFEST_CONTENT_DELETES for m in manifests)
 
+    # What a data manifest's decoding depends on besides its bytes.
+    decoded_as = (with_partition, tuple(sorted(ordinal_types.items())))
+
     def load(manifest: _Manifest) -> dict:
-        data = fetch(manifest.path)
-        if manifest.content == _MANIFEST_CONTENT_DELETES:
-            return _delete_entries(data)
-        return _data_entries(data, with_partition, ordinal_types)
+        io.check(manifest.path)
+        is_delete_manifest = manifest.content == _MANIFEST_CONTENT_DELETES
+        key = (manifest.path, None if is_delete_manifest else decoded_as)
+        cols = _decoded_manifests.get(key)
+        if cols is None:
+            data = fetch(manifest.path)
+            if is_delete_manifest:
+                cols = _delete_entries(data)
+            else:
+                cols = _data_entries(data, with_partition, ordinal_types)
+            _decoded_manifests.put(key, cols)
+        return cols
 
     with ThreadPoolExecutor() as pool:
         decoded = list(pool.map(load, manifests))

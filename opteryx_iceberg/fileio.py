@@ -235,6 +235,9 @@ class _ObjectReader:
             self._checked.add(protocol)
         return filesystem, path
 
+    def check(self, location: str) -> None:
+        self._open(location)
+
     def read_ranges(self, location: str, ranges: list[tuple[int, int]]) -> list:
         """The bytes of each (offset, length) of the object at `location`, in order.
         A store that returns any other number of bytes raises."""
@@ -425,6 +428,10 @@ class IcebergFileIO(FileIO):
 
     def new_input(self, location: str) -> IcebergInputFile:
         return IcebergInputFile(location, self._reader)
+
+    def check(self, location: str) -> None:
+        """Refuse `location` exactly as reading it would, without reading it."""
+        self._reader.check(location)
 
     def read_ranges(self, location: str, ranges: list[tuple[int, int]]) -> list:
         return self._reader.read_ranges(location, ranges)

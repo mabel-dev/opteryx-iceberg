@@ -436,7 +436,9 @@ class IcebergDataset(Dataset):
         `Dataset.manifest_bytes`), built from Iceberg's own manifests. Built on
         every call: opteryx-core caches the decoded manifest by the snapshot's
         `manifest_list` (Iceberg's manifest list, written once per snapshot), so
-        this runs once per snapshot per process, not once per query."""
+        this runs once per snapshot per process, not once per query. The manifests
+        a snapshot shares with one already planned are not read again
+        (`opteryx_iceberg.manifests`)."""
         from opteryx_catalog.catalog.manifest import encode_parquet_manifest
 
         snap = self.snapshot(snapshot_id)
@@ -631,6 +633,39 @@ class IcebergDataset(Dataset):
         self._access.require(UPDATE_TABLE)
         with self._access.refusals_explained():
             self._table = replace_files(self._table, self._io, manifest)
+
+    def merge_commit(
+        self,
+        files=None,
+        positions: dict[str, list[int]] | None = None,
+        author=None,
+        commit_message=None,
+        operation: str = "merge",
+        entries=None,
+        manifest: bytes | None = None,
+    ):
+        """DELETE, UPDATE and MERGE's commit: the files the engine wrote, as `manifest`,
+        and the rows to delete, {data file: row positions}, in one snapshot
+        (opteryx_iceberg.writes.merge_files). The first one to delete a row of a
+        format-version 2 table upgrades it to version 3. Iceberg records no author or
+        message, and spells `operation` its own way."""
+        from opteryx_iceberg.writes import merge_files
+
+        if files is not None or entries is not None or manifest is None:
+            raise NotImplementedError(
+                "opteryx-iceberg merge_commit takes the engine's `manifest` only - not `files` "
+                "or `entries`."
+            )
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            self._table = merge_files(
+                self._table,
+                self._io,
+                manifest,
+                positions or {},
+                operation.upper(),
+                self.delete_vectors_for,
+            )
 
     def truncate(self, author=None, commit_message=None, commit_truncation: bool = False):
         """TRUNCATE: one snapshot with no files (opteryx_iceberg.writes.truncate_table).

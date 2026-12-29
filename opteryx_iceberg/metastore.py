@@ -407,11 +407,11 @@ class IcebergMetastore(Metastore):
             raise DatasetNotFound(identifier) from exc
 
     def create_dataset(self, identifier: str, schema, properties=None, author=None, location=None):
-        """CREATE TABLE: a format-version 2, unpartitioned, unsorted Iceberg
+        """CREATE TABLE: a format-version 2 (`NEW_TABLE_VERSION`), unpartitioned, unsorted Iceberg
         table with default properties (opteryx_iceberg.writes). Iceberg records
         no author. A `location` belongs to a CTAS, which creates its table through
         `create_dataset_with_files`, so it is refused here rather than ignored."""
-        from opteryx_iceberg.writes import FORMAT_VERSION
+        from opteryx_iceberg.writes import NEW_TABLE_VERSION
         from opteryx_iceberg.writes import iceberg_schema
 
         self._access.require(CREATE_TABLE)
@@ -429,7 +429,7 @@ class IcebergMetastore(Metastore):
             self._catalog.create_table(
                 self._to_iceberg_identifier(identifier),
                 schema=iceberg_schema(schema),
-                properties={"format-version": str(FORMAT_VERSION)},
+                properties={"format-version": str(NEW_TABLE_VERSION)},
             )
         return self.load_dataset(identifier)
 

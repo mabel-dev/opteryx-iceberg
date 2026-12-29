@@ -48,6 +48,7 @@ from opteryx.connectors.opteryx_connector import OpteryxConnector
 
 from opteryx_iceberg import UnrestrictedIcebergMetastore
 from opteryx_iceberg import fileio
+from opteryx_iceberg import manifests
 
 NAMESPACE = f"ci_{uuid.uuid4().hex[:12]}"
 
@@ -137,7 +138,9 @@ class TestMetadataIsReadThroughOpteryxCore:
 
         Driven through `manifest_bytes` rather than SQL: opteryx-core caches
         the decoded manifest per manifest list per process, so a query may
-        legitimately read nothing."""
+        legitimately read nothing. The manifests this process already decoded
+        are set aside for the same reason."""
+        monkeypatch.setattr(manifests, "_decoded_manifests", manifests._ManifestCache(1 << 20))
         read = []
         original = fileio._ObjectReader.read
 
@@ -153,9 +156,9 @@ class TestMetadataIsReadThroughOpteryxCore:
 
         assert dataset.manifest_bytes() is not None
         assert fixture["last"].manifest_list in read
-        manifests = [m.manifest_path for m in fixture["last"].manifests(fixture["table"].io)]
-        assert manifests
-        assert set(manifests) <= set(read)
+        paths = [m.manifest_path for m in fixture["last"].manifests(fixture["table"].io)]
+        assert paths
+        assert set(paths) <= set(read)
 
 
 class TestReads:
