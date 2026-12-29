@@ -314,6 +314,10 @@ class IcebergSnapshot:
         return f"IcebergSnapshot(snapshot_id={self.snapshot_id})"
 
 
+# merge_commit's `baseline_snapshot_id` when the engine gives none: None means "no snapshot".
+_UNSTATED = object()
+
+
 class IcebergDataset(Dataset):
     # Iceberg's lower/upper bounds are converted to the ordinal int64 keys
     # opteryx-catalog's own stats builder writes (`_ordinal_bound`), so the
@@ -643,13 +647,16 @@ class IcebergDataset(Dataset):
         operation: str = "merge",
         entries=None,
         manifest: bytes | None = None,
+        baseline_snapshot_id=_UNSTATED,
     ):
         """DELETE, UPDATE and MERGE's commit: the files the engine wrote, as `manifest`,
         and the rows to delete, {data file: row positions}, in one snapshot
         (opteryx_iceberg.writes.merge_files). The first one to delete a row of a
         format-version 2 table upgrades it to version 3. Iceberg records no author or
-        message, and spells `operation` its own way."""
+        message, and spells `operation` its own way. `baseline_snapshot_id` is the snapshot
+        the engine read (None: there was none); an engine older than it states nothing."""
         from opteryx_iceberg.writes import merge_files
+        from opteryx_iceberg.writes import refuse_row_changes_since
 
         if files is not None or entries is not None or manifest is None:
             raise NotImplementedError(
@@ -657,6 +664,8 @@ class IcebergDataset(Dataset):
                 "or `entries`."
             )
         self._access.require(UPDATE_TABLE)
+        if baseline_snapshot_id is not _UNSTATED:
+            refuse_row_changes_since(self._table, baseline_snapshot_id, operation.upper())
         with self._access.refusals_explained():
             self._table = merge_files(
                 self._table,

@@ -1067,6 +1067,30 @@ def _with_vectors(table) -> tuple[Table, tuple[dict, ...]]:
     return replace(table, metadata=upgraded), (update,)
 
 
+def refuse_row_changes_since(table, baseline: int | None, statement: str) -> None:
+    """Raise a lost race unless every snapshot since `baseline`, the one the engine read
+    (None: the table had none), added rows or only rewrote files. Any other may have
+    changed the rows this statement read. Added rows are not safe for a MERGE: an
+    insert-only MERGE is recorded as an "append" like any INSERT, and it may have
+    inserted the very rows this one is about to."""
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
+    safe_operations = ("replace",) if statement == "MERGE" else ("append", "replace")
+    snapshot = table.metadata.current_snapshot()
+    while (None if snapshot is None else snapshot.snapshot_id) != baseline:
+        parent = None
+        safe = snapshot is not None and snapshot.summary.get("operation") in safe_operations
+        if safe and snapshot.parent_snapshot_id is not None:
+            parent = table.metadata.snapshot_by_id(snapshot.parent_snapshot_id)
+            safe = parent is not None  # expired: what it did cannot be known
+        if not safe:
+            raise SnapshotRaceError(
+                f"Iceberg table {table.name} moved on during this {statement}: a commit since "
+                f"snapshot {baseline} may have changed the rows it read."
+            )
+        snapshot = parent
+
+
 def merge_files(
     table,
     io,

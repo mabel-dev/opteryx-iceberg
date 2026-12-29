@@ -330,12 +330,37 @@ def test_a_change_to_the_same_rows_is_a_lost_race(lake, monkeypatch, other, afte
     assert rows(lake) == after
 
 
-def test_a_change_to_other_rows_is_not(lake, monkeypatch):
+def test_a_change_to_other_rows_is_a_lost_race_too(lake, monkeypatch):
     lake.create()
     lake.insert(1, 2, 3)
     _before_the_commit(lake, monkeypatch, "UPDATE {ws}.ns.t SET name = 'theirs' WHERE id = 1")
+    with pytest.raises(Exception, match="Another writer committed"):
+        lake.run("UPDATE {ws}.ns.t SET name = 'ours' WHERE id = 2")
+    assert rows(lake) == [(1, "theirs"), (2, "n2"), (3, "n3")]
+
+
+MERGE_NEW_ROW = (
+    "MERGE INTO {ws}.ns.t AS t USING (SELECT * FROM (VALUES (9, 'new')) AS v(id, name)) AS s "
+    "ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = s.name "
+    "WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)"
+)
+
+
+def test_two_merges_inserting_the_same_row_leave_it_once(lake, monkeypatch):
+    lake.create()
+    lake.insert(1, 2)
+    _before_the_commit(lake, monkeypatch, MERGE_NEW_ROW)
+    with pytest.raises(Exception, match="Another writer committed"):
+        lake.run(MERGE_NEW_ROW)
+    assert rows(lake) == [(1, "n1"), (2, "n2"), (9, "new")]
+
+
+def test_rows_added_meanwhile_are_not_a_lost_race(lake, monkeypatch):
+    lake.create()
+    lake.insert(1, 2)
+    _before_the_commit(lake, monkeypatch, "INSERT INTO {ws}.ns.t VALUES (3, 'theirs')")
     lake.run("UPDATE {ws}.ns.t SET name = 'ours' WHERE id = 2")
-    assert rows(lake) == [(1, "theirs"), (2, "ours"), (3, "n3")]
+    assert rows(lake) == [(1, "n1"), (2, "ours"), (3, "theirs")]
 
 
 def test_a_commit_between_the_load_and_ours_is_a_lost_race(lake, monkeypatch):
