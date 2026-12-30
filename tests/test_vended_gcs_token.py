@@ -16,6 +16,7 @@ from test_manifest_planning import _ordinal_types
 from test_rest import SCHEMA
 from test_rest import start  # noqa: F401 - a fixture
 
+from opteryx.compiled.http_client import RequestAuth
 from opteryx_iceberg import UnrestrictedIcebergMetastore
 from opteryx_iceberg import fileio
 from opteryx_iceberg.access import WriteRefused
@@ -48,12 +49,12 @@ def never_as_opteryx(monkeypatch):
 
 
 def _bearer(io):
-    return io.data_filesystem.native_auth_header()
+    return io.data_filesystem.request_auth()
 
 
 def test_metadata_and_data_are_read_with_the_token():
     io = IcebergFileIO(_vended(), AnyLocation())
-    assert _bearer(io) == f"Bearer {TOKEN}"
+    assert _bearer(io) == RequestAuth.from_bearer(f"Bearer {TOKEN}")
     filesystem, path = io._reader._open("gcs://lake/t/snap.avro")
     assert filesystem is io.data_filesystem and path == "gs://lake/t/snap.avro"
     dataset = IcebergDataset("ns.t", SimpleNamespace(), io)
@@ -92,7 +93,7 @@ def test_an_expiry_the_catalog_does_not_give_is_not_invented(expiry):
     io = IcebergFileIO(
         {"gcs.oauth2.token": TOKEN, "gcs.oauth2.token-expires-at": expiry}, AnyLocation()
     )
-    assert _bearer(io) == f"Bearer {TOKEN}"
+    assert _bearer(io) == RequestAuth.from_bearer(f"Bearer {TOKEN}")
 
 
 def test_an_expiry_that_is_not_a_time_is_refused():
@@ -125,7 +126,7 @@ def test_a_token_running_out_is_renewed_by_loading_the_table(served):
     vend(_vended("first", 60))
     dataset = metastore.load_dataset("ns.t")
     vend(_vended("second"))
-    assert _bearer(dataset) == "Bearer second"
+    assert _bearer(dataset) == RequestAuth.from_bearer("Bearer second")
 
 
 def test_a_catalog_that_stops_vending_does_not_fall_back_to_opteryx(served):

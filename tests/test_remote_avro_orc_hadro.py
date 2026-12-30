@@ -3,7 +3,7 @@
 
 hadro (mabel-dev/hadro) is a read-only S3 server over a local directory that, with keys set,
 verifies the SigV4 signature of every request. So these tests exercise the REAL S3 filesystem:
-its credential chain, its presigned URL, the native Source's GET - and a request that is
+its credential chain, its signed requests, the native Source's GET - and a request that is
 mis-signed fails here as it would against AWS. No fake filesystem, no live service.
 
 The same table is read from local files as the oracle: the only variable is the transport.
@@ -71,7 +71,9 @@ def table(request, tmp_path, monkeypatch):
     local_path.write_bytes(data)
     local.add(data_file(local_path, file_format, 5, len(data)))
 
-    config = hadro.Config(data=str(root), access_key=ACCESS_KEY, secret_key=SECRET_KEY)
+    config = hadro.Config(
+        data=str(root), access_key=ACCESS_KEY, secret_key=SECRET_KEY, refuse_presigned=True
+    )
     with hadro.Server(config=config, port=0) as server:
         monkeypatch.setenv("AWS_S3_ENDPOINT", server.endpoint)
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)

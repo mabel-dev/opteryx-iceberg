@@ -1,0 +1,33 @@
+-- Upserts: Flink records each as an equality delete, and a key repeated within one
+-- commit as a position delete (v2) or a deletion vector (v3).
+SET 'execution.runtime-mode'='batch';
+SET 'table.dml-sync'='true';
+SET 'parallelism.default'='1';
+SET 'table.local-time-zone'='UTC';
+CREATE CATALOG lk WITH ('type'='iceberg','catalog-impl'='org.apache.iceberg.jdbc.JdbcCatalog','uri'='jdbc:sqlite:/work/lake.db','jdbc.schema-version'='V1','warehouse'='s3://interop/lake','io-impl'='org.apache.iceberg.aws.s3.S3FileIO','s3.endpoint'='http://s3:8333','s3.path-style-access'='true');
+CREATE DATABASE IF NOT EXISTS lk.flink;
+CREATE TEMPORARY TABLE seq (id BIGINT) WITH ('connector'='datagen','fields.id.kind'='sequence','fields.id.start'='0','fields.id.end'='2999','number-of-rows'='3000');
+CREATE TABLE lk.flink.v2_upsert_flat (id BIGINT NOT NULL, grp INT NOT NULL, name STRING, v DOUBLE, PRIMARY KEY (id) NOT ENFORCED)  WITH ('format-version'='2','write.upsert.enabled'='true');
+INSERT INTO lk.flink.v2_upsert_flat SELECT id, CAST(MOD(id,5) AS INT), 'a'||CAST(id AS STRING), CAST(id AS DOUBLE) FROM seq;
+INSERT INTO lk.flink.v2_upsert_flat SELECT id, CAST(MOD(id,5) AS INT), CASE WHEN MOD(id,11)=0 THEN CAST(NULL AS STRING) ELSE 'b'||CAST(id AS STRING) END, CAST(id AS DOUBLE)*2 FROM seq WHERE MOD(id,7)=0;
+INSERT INTO lk.flink.v2_upsert_flat SELECT * FROM (VALUES (CAST(3 AS BIGINT),3,'c1',CAST(1 AS DOUBLE)),(CAST(3 AS BIGINT),3,'c2',CAST(2 AS DOUBLE)),(CAST(9001 AS BIGINT),1,'new',CAST(3 AS DOUBLE))) AS x(id,grp,name,v);
+CREATE TEMPORARY TABLE out_2_flat (id BIGINT, grp INT, name STRING, v DOUBLE) WITH ('connector'='filesystem','path'='file:///work/rows_flink/flink.v2_upsert_flat','format'='json');
+INSERT INTO out_2_flat SELECT * FROM lk.flink.v2_upsert_flat;
+CREATE TABLE lk.flink.v2_upsert_part (id BIGINT NOT NULL, grp INT NOT NULL, name STRING, v DOUBLE, PRIMARY KEY (id, grp) NOT ENFORCED) PARTITIONED BY (grp) WITH ('format-version'='2','write.upsert.enabled'='true');
+INSERT INTO lk.flink.v2_upsert_part SELECT id, CAST(MOD(id,5) AS INT), 'a'||CAST(id AS STRING), CAST(id AS DOUBLE) FROM seq;
+INSERT INTO lk.flink.v2_upsert_part SELECT id, CAST(MOD(id,5) AS INT), CASE WHEN MOD(id,11)=0 THEN CAST(NULL AS STRING) ELSE 'b'||CAST(id AS STRING) END, CAST(id AS DOUBLE)*2 FROM seq WHERE MOD(id,7)=0;
+INSERT INTO lk.flink.v2_upsert_part SELECT * FROM (VALUES (CAST(3 AS BIGINT),3,'c1',CAST(1 AS DOUBLE)),(CAST(3 AS BIGINT),3,'c2',CAST(2 AS DOUBLE)),(CAST(9001 AS BIGINT),1,'new',CAST(3 AS DOUBLE))) AS x(id,grp,name,v);
+CREATE TEMPORARY TABLE out_2_part (id BIGINT, grp INT, name STRING, v DOUBLE) WITH ('connector'='filesystem','path'='file:///work/rows_flink/flink.v2_upsert_part','format'='json');
+INSERT INTO out_2_part SELECT * FROM lk.flink.v2_upsert_part;
+CREATE TABLE lk.flink.v3_upsert_flat (id BIGINT NOT NULL, grp INT NOT NULL, name STRING, v DOUBLE, PRIMARY KEY (id) NOT ENFORCED)  WITH ('format-version'='3','write.upsert.enabled'='true');
+INSERT INTO lk.flink.v3_upsert_flat SELECT id, CAST(MOD(id,5) AS INT), 'a'||CAST(id AS STRING), CAST(id AS DOUBLE) FROM seq;
+INSERT INTO lk.flink.v3_upsert_flat SELECT id, CAST(MOD(id,5) AS INT), CASE WHEN MOD(id,11)=0 THEN CAST(NULL AS STRING) ELSE 'b'||CAST(id AS STRING) END, CAST(id AS DOUBLE)*2 FROM seq WHERE MOD(id,7)=0;
+INSERT INTO lk.flink.v3_upsert_flat SELECT * FROM (VALUES (CAST(3 AS BIGINT),3,'c1',CAST(1 AS DOUBLE)),(CAST(3 AS BIGINT),3,'c2',CAST(2 AS DOUBLE)),(CAST(9001 AS BIGINT),1,'new',CAST(3 AS DOUBLE))) AS x(id,grp,name,v);
+CREATE TEMPORARY TABLE out_3_flat (id BIGINT, grp INT, name STRING, v DOUBLE) WITH ('connector'='filesystem','path'='file:///work/rows_flink/flink.v3_upsert_flat','format'='json');
+INSERT INTO out_3_flat SELECT * FROM lk.flink.v3_upsert_flat;
+CREATE TABLE lk.flink.v3_upsert_part (id BIGINT NOT NULL, grp INT NOT NULL, name STRING, v DOUBLE, PRIMARY KEY (id, grp) NOT ENFORCED) PARTITIONED BY (grp) WITH ('format-version'='3','write.upsert.enabled'='true');
+INSERT INTO lk.flink.v3_upsert_part SELECT id, CAST(MOD(id,5) AS INT), 'a'||CAST(id AS STRING), CAST(id AS DOUBLE) FROM seq;
+INSERT INTO lk.flink.v3_upsert_part SELECT id, CAST(MOD(id,5) AS INT), CASE WHEN MOD(id,11)=0 THEN CAST(NULL AS STRING) ELSE 'b'||CAST(id AS STRING) END, CAST(id AS DOUBLE)*2 FROM seq WHERE MOD(id,7)=0;
+INSERT INTO lk.flink.v3_upsert_part SELECT * FROM (VALUES (CAST(3 AS BIGINT),3,'c1',CAST(1 AS DOUBLE)),(CAST(3 AS BIGINT),3,'c2',CAST(2 AS DOUBLE)),(CAST(9001 AS BIGINT),1,'new',CAST(3 AS DOUBLE))) AS x(id,grp,name,v);
+CREATE TEMPORARY TABLE out_3_part (id BIGINT, grp INT, name STRING, v DOUBLE) WITH ('connector'='filesystem','path'='file:///work/rows_flink/flink.v3_upsert_part','format'='json');
+INSERT INTO out_3_part SELECT * FROM lk.flink.v3_upsert_part;

@@ -115,8 +115,11 @@ class RestCatalog:
             params["warehouse"] = warehouse
         served = _json(self._send("GET", f"{self._uri}/v1/config", params=params))
         configured = self._properties
+        # AWS Glue serves a default for this header; each request already sets its own.
+        defaults = dict(served.get("defaults") or {})
+        defaults.pop("header.Content-Type", None)
         merged = {
-            **(served.get("defaults") or {}),
+            **defaults,
             **configured,
             **(served.get("overrides") or {}),
         }

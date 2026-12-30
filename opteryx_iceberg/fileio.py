@@ -8,7 +8,7 @@ The FileIO pyiceberg needs for the catalogs it serves is in
 
 Each read is the whole object in ONE GET, via
 `opteryx.connectors.io_systems.create_filesystem` - the same S3 (SigV4
-presigned), GCS and local clients the engine's scans use. This replaces
+signed), GCS and local clients the engine's scans use. This replaces
 pyiceberg's default PyArrowFileIO, which sends a HEAD (for the object size)
 before every GET: two serial round trips per metadata file, where one does,
 since Iceberg metadata files are always read whole. The clients are held per

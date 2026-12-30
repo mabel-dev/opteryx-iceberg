@@ -4,7 +4,7 @@
 No live bucket is ever touched. A local http.server plays object storage, and the filesystem
 factory (`opteryx.connectors.io_systems.create_filesystem`) is the seam: a fake filesystem
 declares, as the real GCS and S3 ones do, ONE way a native read authenticates - a bearer
-header (GCS) or a signed URL (S3). The store refuses an unauthenticated request, so a test
+header, or a signed URL (GCS_SIGN_URLS). The store refuses an unauthenticated request, so a test
 that reads rows proves the credential reached the native Source.
 """
 
@@ -23,6 +23,7 @@ from test_avro_data_files import Env as AvroEnv
 from test_orc_data_files import IDS
 from test_orc_data_files import _table as orc_table
 
+from opteryx.compiled.http_client import RequestAuth
 from opteryx.exceptions import DatasetReadError
 from opteryx.exceptions import NotSupportedError
 
@@ -67,40 +68,30 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class BearerFilesystem:
-    """GCS-like: a bearer header, unsigned URLs."""
-
-    signs_urls = False
+    """GCS-like: a bearer header."""
 
     def __init__(self, base):
         self.base = base
 
-    def native_auth_header(self):
-        return BEARER
+    def request_auth(self):
+        return RequestAuth.from_bearer(BEARER)
 
-    def object_url(self, path):
+    def fetch_url(self, path):
         return f"{self.base}/{path.split('://', 1)[1]}"
-
-    def rewrite_to_signed_url(self, path, expiry_seconds=3600):  # pragma: no cover
-        raise AssertionError("a bearer filesystem must not sign")
 
 
 class SigningFilesystem:
-    """S3-like: the URL is the credential, no header."""
-
-    signs_urls = True
+    """GCS with GCS_SIGN_URLS: the URL is the credential, no header."""
 
     def __init__(self, base, signature="ok"):
         self.base = base
         self.signature = signature
 
-    def native_auth_header(self):
-        return None
+    def request_auth(self):
+        return RequestAuth()
 
-    def rewrite_to_signed_url(self, path, expiry_seconds=3600):
+    def fetch_url(self, path):
         return f"{self.base}/{path.split('://', 1)[1]}?X-Sig={self.signature}"
-
-    def object_url(self, path):  # pragma: no cover
-        raise AssertionError("a signing filesystem must not be asked for an unsigned URL")
 
 
 @pytest.fixture
@@ -179,19 +170,6 @@ def test_a_missing_object_fails_the_query(remote, store):
     remote.install(BearerFilesystem(store.base))
     with pytest.raises(DatasetReadError):
         remote.rows(f"SELECT id FROM {remote.name}")
-
-
-def test_a_filesystem_declaring_no_credential_is_never_asked_to_send_an_anonymous_read(remote, store):
-    class Neither:
-        signs_urls = False
-
-        def native_auth_header(self):
-            return None
-
-    remote.install(Neither())
-    with pytest.raises(NotSupportedError, match="declares neither signed URLs nor an authorization header"):
-        remote.rows(f"SELECT id FROM {remote.name}")
-    assert store.requests == []
 
 
 @pytest.mark.parametrize("uri", ["s3a://bucket/t/a", "gcs://bucket/t/a"])

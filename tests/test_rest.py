@@ -575,3 +575,14 @@ def test_another_catalog_type_says_what_to_install():
         pytest.raises(ModuleNotFoundError, match=r"'sql' needs pyiceberg.*\[pyiceberg\]"),
     ):
         UnrestrictedIcebergMetastore("ws", catalog_type="sql", uri="sqlite://")
+
+
+def test_the_content_type_glue_serves_is_ignored(start):
+    header = {"header.Content-Type": "application/x-amz-json-1.1"}
+    service = start(config={"defaults": header})
+    client(service).list_namespaces()
+    assert header["header.Content-Type"] not in [r.headers["Content-Type"] for r in service.requests]
+    with pytest.raises(ValueError, match="tried to set"):
+        client(start(config={"overrides": header}))
+    with pytest.raises(ValueError, match="tried to set"):
+        client(start(config={"defaults": {**header, "header.X-Other": "1"}}))
