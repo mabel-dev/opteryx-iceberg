@@ -15,6 +15,7 @@ from opteryx_catalog import trigger_firing
 import opteryx
 from opteryx import connectors
 from opteryx.connectors import Resolution
+from opteryx.connectors.local_store_connector import LocalStoreConnector
 from opteryx.connectors.opteryx_connector import OpteryxConnector
 
 
@@ -181,6 +182,13 @@ class BoundWorkspace:
             connector=OpteryxConnector, config={"catalog": catalog, **config}, version="1"
         )
         return lambda name: resolution if name == self.workspace else None
+
+    def beside(self, name: str, root) -> None:
+        """Another workspace, on local disk, that this one's entry holds the settings of."""
+        connectors.register_workspace(name, LocalStoreConnector, store_root=str(root))
+        local = Resolution(connector=LocalStoreConnector, config={"store_root": str(root)})
+        ours = connectors._workspace_settings_resolver
+        connectors._workspace_settings_resolver = lambda at: local if at == name else ours(at)
 
     def _submitted(self, payload):
         self.jobs.append(payload["sql_text"])

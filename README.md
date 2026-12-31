@@ -188,6 +188,10 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - If another commit gets in first, the change is worked out again on what that commit left.
 - `RENAME TO` changes the catalog's name for the table, in the same schema or another. **The files stay where they were**, so a catalog that gives each table a location made from its name may then refuse a new table under the old name (Polaris does). A materialized view, and a table with triggers, cannot be renamed. Views and queries that use the old name are not changed.
 
+### Copying from another workspace
+
+`INSERT ... SELECT` and `CREATE TABLE ... AS SELECT` can read another workspace's tables if that workspace allows it: `ALTER WORKSPACE <source> SET egress_protection TO OFF`, and protection is on unless it is turned off. The setting is read through this workspace's own Opteryx catalog entry, so a copy is refused where there is no such entry.
+
 ### Embedding indexes
 
 `CREATE EMBEDDING INDEX name_vec ON t (name)` adds a column that Opteryx fills with a vector of `name` on every write, and that `MATCH` and `COSINE_SIMILARITY` search by. Iceberg has no vector type before format version 4, which is not finished. So:
@@ -197,6 +201,7 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - Rows that were there before the index, or that another engine wrote without a vector, have none until an `UPDATE` sets their source column.
 - **Another engine that changes the source text leaves the old vector beside it**, unless it changes that too. `OPTIMIZE` keeps vectors as they are.
 - The source column cannot be dropped, and the index's column goes only by `DROP EMBEDDING INDEX`. After that, `VERSION AS OF` an earlier snapshot shows it as the list of floats it is stored as.
+- `INSERT INTO t SELECT ... FROM s` over the whole of a table `s` that has an index on the same text, made by the same embedder, copies its vectors and embeds only text that has none. That is how an indexed table moves to Iceberg: create the table and its index, then insert. It holds every vector in memory: about 7 GB at the peak for 456,000 of 1,024 dimensions.
 - One index to a table, on Parquet data files only. `CREATE TEXT INDEX` is refused.
 
 ### Tasks, triggers and materialized views

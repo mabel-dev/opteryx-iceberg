@@ -14,6 +14,7 @@ from opteryx_catalog.trigger_firing import fire_trigger
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.exceptions import NoSuchTableError
 
+from opteryx.connectors import connector_factory
 from opteryx.exceptions import DatasetNotFoundError
 from opteryx.exceptions import DatasetReadError
 from opteryx_iceberg import UnrestrictedIcebergMetastore
@@ -347,3 +348,16 @@ def test_a_graph_is_found_where_it_was_saved(lake):
     assert found == [("a", "b")]
     assert "people" in lake.rows("SHOW CREATE PROPERTY GRAPH {ws}.ns.g")[0][1]
     lake.run("DROP PROPERTY GRAPH {ws}.ns.g")
+
+
+def test_a_version_is_found_by_its_snapshot_with_the_one_before_it(lake):
+    """What a commit found after the fact is reported with (upload.opteryx's retries)."""
+    add(lake, (3, "c"))
+    connector = connector_factory(f"{lake.workspace}.ns.src", telemetry=None)
+    table = connector._get_catalog(lake.workspace).load_dataset("ns.src")
+    second = table.metadata.current_snapshot()
+    (two, one) = table.version_of(second.snapshot_id)
+    assert two == table.current_version and one.snapshot_id == second.parent_snapshot_id
+    assert one.order < two.order and one.sequence == two.sequence
+    assert table.version_of(one.snapshot_id) == (one, None)
+    assert table.version_of(12345) == (None, None)

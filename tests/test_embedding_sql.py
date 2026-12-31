@@ -5,17 +5,24 @@ either package here."""
 import glob
 import json
 import os
+import uuid
 
 import numpy as np
+import opteryx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _avro_data_files import avro_field
+from _catalog_entry import BoundWorkspace
 from _v3_lake import entries
 from _v3_lake import lake  # noqa: F401
 from _v3_lake import manifests
 from draken.ops.kernels._kernel_registry import lookup_kernel
+from opteryx.compiled.vector_ops import vector_ops
+from opteryx.connectors import register_workspace
+from opteryx.connectors.local_store_connector import LocalStoreConnector
 from opteryx.connectors.opteryx_connector import OpteryxConnector
+from opteryx.exceptions import EgressRestrictedError
 from opteryx.types.vectors.embedding_capability import CORE_EMBEDDING_IDENTITY
 from opteryx.types.vectors.embedding_capability import register_embedding_capability
 from pyiceberg.schema import Schema
@@ -29,6 +36,7 @@ from test_alter_sql import meanwhile  # noqa: F401
 from test_nested_orc_data_files import Env
 from test_optimize_sql import no_small_files  # noqa: F401
 
+from opteryx_iceberg import UnrestrictedIcebergMetastore
 from opteryx_iceberg.embeddings import PROPERTY
 from opteryx_iceberg.embeddings import property_value
 
@@ -173,6 +181,70 @@ def test_update_merge_and_delete_keep_it_right(table):
     assert sorted(after) == [1, 2, 3, 9]
     assert None not in after.values()
     assert after[2] == before[3] and after[3] != before[3]
+
+
+@pytest.fixture
+def move(lake, tmp_path):
+    """The Iceberg workspace with its catalog entry, and `native.t`, a table to copy there."""
+    binding = {"uri": lake.service.uri, "warehouse": "w", "access": "read_write"}
+    lake.create(version=2)
+    with BoundWorkspace(
+        f"move_{uuid.uuid4().hex[:8]}", UnrestrictedIcebergMetastore, catalog_type="rest", **binding
+    ) as bound:
+        bound.beside("native", tmp_path / "native")
+        bound.session = opteryx.session(
+            user="mover", access_policies=[{"pattern": "*", "role": "owner"}]
+        )
+        bound.run("CREATE TABLE native.t (id BIGINT, name VARCHAR)")
+        bound.run("INSERT INTO native.t VALUES (1, 'before')")
+        bound.run("CREATE EMBEDDING INDEX v ON native.t (name)")
+        bound.run("INSERT INTO native.t VALUES (2, 'red planet'), (3, 'blue moon'), (4, NULL)")
+        bound.run("CREATE EMBEDDING INDEX name_vec ON {ws}.ns.t (name)")
+        yield bound
+
+
+def protect(bound, workspace, on):
+    """What ALTER WORKSPACE ... SET egress_protection stores."""
+    store = bound.entry.firestore_client.collection(workspace)
+    store.document("$properties").set({"egress_protection": on})
+
+
+def test_a_table_moves_to_iceberg_with_its_vectors(move, monkeypatch):
+    """Its texts are not embedded again, but for the one that had no vector."""
+    made = []
+
+    class Recorded(vector_ops.EmbeddingFill):
+        def __init__(self, *_):
+            made.append(self)
+
+    monkeypatch.setattr(vector_ops, "EmbeddingFill", Recorded)
+    protect(move, "native", on=False)
+    move.run("INSERT INTO {ws}.ns.t SELECT * FROM native.t")
+    assert [fill.embedded for fill in made] == [1]
+    theirs, ours = dict(move.rows("SELECT id, v FROM native.t")), dict(move.rows(VECTORS))
+    assert theirs.pop(1) is None and len(ours.pop(1)) == 256
+    assert ours == theirs
+    assert ours[2] is not None and ours[4] is None
+
+
+@pytest.mark.parametrize("protected", [True, None], ids=["on", "never set"])
+def test_a_workspace_that_protects_its_data_is_not_copied(move, protected):
+    if protected is not None:
+        protect(move, "native", on=protected)
+    for write in ("INSERT INTO {ws}.ns.t SELECT", "CREATE TABLE {ws}.ns.new AS SELECT"):
+        with pytest.raises(EgressRestrictedError, match="ALTER WORKSPACE native"):
+            move.run(write + " * FROM native.t")
+    assert move.rows("SELECT id FROM {ws}.ns.t") == []
+
+
+def test_nothing_is_copied_where_nobody_can_say(lake, tmp_path):
+    """No catalog entry, so nowhere to read what the other workspace allows."""
+    register_workspace("native", LocalStoreConnector, store_root=str(tmp_path / "native"))
+    lake.create()
+    lake.session = opteryx.session(user="m", access_policies=[{"pattern": "*", "role": "owner"}])
+    lake.run("CREATE TABLE native.t AS SELECT 1 AS id, 'a' AS name")
+    with pytest.raises(EgressRestrictedError, match="cannot evaluate egress protection"):
+        lake.run("INSERT INTO {ws}.ns.t SELECT * FROM native.t")
 
 
 def test_replace_fills_it(table):

@@ -359,6 +359,17 @@ class IcebergDataset(Dataset):
             snapshot.snapshot_id, snapshot.sequence_number, self.metadata.json["table-uuid"]
         )
 
+    def version_of(self, snapshot_id: int) -> tuple[TableVersion | None, TableVersion | None]:
+        """The version `snapshot_id` is, and the one it was made from. Either is None where
+        the table keeps no such snapshot; a table's first has no parent."""
+        snapshot = self.metadata.snapshot_by_id(snapshot_id)
+        if snapshot is None:
+            return None, None
+        parent = None
+        if snapshot.parent_snapshot_id is not None:
+            parent = self.metadata.snapshot_by_id(snapshot.parent_snapshot_id)
+        return self._version(snapshot), None if parent is None else self._version(parent)
+
     @property
     def current_version(self) -> TableVersion | None:
         snapshot = self.metadata.current_snapshot()
@@ -375,10 +386,7 @@ class IcebergDataset(Dataset):
         """The version `committed_version` was made from, or None if it was the table's
         first (or the table no longer keeps that one)."""
         made = self._table.committed
-        if made is None or made.parent_snapshot_id is None:
-            return None
-        parent = self.metadata.snapshot_by_id(made.parent_snapshot_id)
-        return None if parent is None else self._version(parent)
+        return None if made is None else self.version_of(made.snapshot_id)[1]
 
     @property
     def data_filesystem(self) -> Any:
