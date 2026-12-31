@@ -46,6 +46,7 @@ test = [
     "pyiceberg[sql-sqlite,pyiceberg-core]==0.12.0rc1",
     "pyarrow",
     "fastavro",
+    "numpy",
 ]
 
 [tool.setuptools.package-dir]
