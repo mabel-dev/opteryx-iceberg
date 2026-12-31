@@ -32,6 +32,7 @@ from opteryx_iceberg.access import CREATE_TABLE
 from opteryx_iceberg.access import DROP_NAMESPACE
 from opteryx_iceberg.access import DROP_TABLE
 from opteryx_iceberg.access import READ
+from opteryx_iceberg.access import READ_WRITE
 from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.access import check_access
@@ -143,12 +144,20 @@ class IcebergMetastore(Metastore):
         workspace: str,
         catalog_type: str = "rest",
         access: str = READ,
+        expire_snapshots: bool = False,
         **properties,
     ):
         check_tenant_properties(catalog_type, properties)
-        self._open(workspace, catalog_type, access, properties)
+        self._open(workspace, catalog_type, access, properties, expire_snapshots)
 
-    def _open(self, workspace: str, catalog_type: str, access: str, properties: dict) -> None:
+    def _open(
+        self,
+        workspace: str,
+        catalog_type: str,
+        access: str,
+        properties: dict,
+        expire_snapshots: bool,
+    ) -> None:
         """
         Args:
             workspace: the Opteryx workspace prefix this instance was
@@ -172,6 +181,9 @@ class IcebergMetastore(Metastore):
             access: "read" (the default) or "read_write". Read-only refuses
                 every write before anything is asked of the catalog
                 (opteryx_iceberg.access).
+            expire_snapshots: whether OPTIMIZE also removes a table's expired
+                snapshots and deletes their files (opteryx_iceberg.expiration).
+                Only True does, and only with access="read_write".
             properties: the catalog's own (e.g. `uri`, `warehouse`,
                 `token`, `credential`, `auth={...}`), which IcebergMetastore
                 has already checked. Values may be nested - pyiceberg's own
@@ -225,6 +237,7 @@ class IcebergMetastore(Metastore):
             self._catalog = PyIcebergCatalog.load(workspace, catalog_type, properties)
         self._access = WriteAccess(workspace, access, self._catalog)
         self.io = IcebergFileIO(properties, self._locations())
+        self.expires_on_optimize = expire_snapshots is True and access == READ_WRITE
 
     def require_writes(self) -> None:
         """Raise `ReadOnlyConnectorError` if this workspace is read-only. opteryx-core
@@ -544,6 +557,41 @@ class IcebergMetastore(Metastore):
                     raise  # still there: the service refused, and said "not found"
                 raise DatasetNotFound(identifier) from exc
 
+    def claim_maintenance_lease(
+        self, identifier: str, holder: str, operation: str, ttl_seconds: int = 0
+    ) -> str:
+        """OPTIMIZE asks for this before it writes a file. An Iceberg catalog has no
+        lease to give, so this holds nothing and keeps no one out: two compactions of a
+        table can run at once, and the commit refuses the later one if they rewrote the
+        same file (opteryx_iceberg.writes.compact_files). It refuses a table that commit
+        would refuse, before the work is done."""
+        from opteryx_iceberg.writes import refuse_changed_columns
+        from opteryx_iceberg.writes import refuse_unwritable
+
+        self._access.require(UPDATE_TABLE)
+        table = self._load_table(identifier)
+        refuse_unwritable(table)
+        snapshot = table.metadata.current_snapshot()
+        if snapshot is not None:
+            refuse_changed_columns(table, snapshot)
+        return identifier
+
+    def renew_maintenance_lease(self, lease: str, ttl_seconds: int = 0) -> str:
+        return lease
+
+    def release_maintenance_lease(self, lease: str) -> bool:
+        return True
+
+    def expire_snapshots(self, identifier: str) -> dict[str, int]:
+        """Remove the table's expired snapshots and the files only they used; how many files
+        of each kind were deleted (opteryx_iceberg.expiration)."""
+        from opteryx_iceberg.expiration import expire_snapshots
+
+        self._access.require(UPDATE_TABLE)
+        table = self._load_table(identifier)
+        with self._access.refusals_explained():
+            return expire_snapshots(table, self._table_io(table))
+
     def drop_view(self, identifier: str, author: str | None = None) -> None:
         raise NotImplementedError(
             "opteryx-iceberg does not support Iceberg views."
@@ -611,6 +659,7 @@ class UnrestrictedIcebergMetastore(IcebergMetastore):
         workspace: str,
         catalog_type: str = "rest",
         access: str = READ,
+        expire_snapshots: bool = False,
         **properties,
     ):
-        self._open(workspace, catalog_type, access, properties)
+        self._open(workspace, catalog_type, access, properties, expire_snapshots)

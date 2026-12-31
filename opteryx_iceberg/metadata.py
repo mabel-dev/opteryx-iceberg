@@ -284,8 +284,8 @@ class Metadata:
         return self._specs[self.default_spec_id]
 
     # These two are read by control.opteryx, to describe an external table.
-    # opteryx-core also looks at `sort_orders`, for CLUSTER BY columns, and passes
-    # over these objects: an Iceberg order may sort by a transform of a column.
+    # opteryx-core asks for `IcebergDataset.cluster_by_columns` instead: an Iceberg
+    # order may sort by a transform of a column.
     @property
     def partition_specs(self) -> list[PartitionSpec]:
         return [

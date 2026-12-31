@@ -168,10 +168,22 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - `DELETE`, `UPDATE` and `MERGE` need a REST catalog: pyiceberg cannot write version 3, so in a SQL, Hive or Glue catalog they are refused.
 - An `UPDATE` or a `MERGE` gives the rows it writes new row ids, rather than carrying over the ids they had.
 - A `DELETE`, `UPDATE` or `MERGE` fails as a lost race, changing nothing, when any commit since it read the table did more than add rows or rewrite files, or removed one of its data files. A `MERGE` also fails when rows were added, because Iceberg records an insert-only `MERGE` as an append and it may have inserted the same rows. Run it again.
-- No replace or truncate deletes a data file, so earlier snapshots still read. Nothing here expires snapshots yet, so replaced files accumulate.
+- `OPTIMIZE TABLE` is one `replace` snapshot: small data files become fewer, larger ones, without the rows that had been deleted, and the deletion vectors and position delete files that no remaining data file needs leave the table. The manifests it touches become one. The table keeps its format version. An Iceberg manifest does not record how large a file is in memory, which is what decides whether it is small, so each file's footer is read to work it out. Files of about 500 MB and more in memory are merged in the table's Iceberg sort order, as far as that order names plain columns (`id`, not `day(ts)`) and always ascending; smaller ones are only joined together until they reach that size.
+- On a version 3 table the rows keep their row ids and the sequence number of the commit that last changed them: the files written hold both, as the columns `_row_id` and `_last_updated_sequence_number`.
+- An `OPTIMIZE` fails as a lost race, changing nothing, when another commit removed one of the files it read or deleted rows from one. Rows added meanwhile, and changes to its other files, are no obstacle. It is refused when a column was dropped, renamed or changed since the table's last commit, until the next write.
+- No replace, truncate or `OPTIMIZE` deletes a data file, so earlier snapshots still read. Replaced files accumulate until their snapshots expire: see [Expiring snapshots](#expiring-snapshots).
 - `DROP TABLE` does not request a purge: the table leaves the catalog and its files stay in storage, unless the catalog removes them by its own policy. `DROP SCHEMA` is refused while the namespace holds anything.
 - When a commit's outcome is unknown (a 5xx other than 501, a 408, a timeout, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
 - Refused by name: RENAME, ALTER, materialized views, replacing or changing the rows of a table that has an earlier partition spec or equality delete files, replacing or truncating one that has position delete files, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+
+### Expiring snapshots
+
+Off unless the metastore is given `expire_snapshots=True` with `access="read_write"`. Then each `OPTIMIZE TABLE`, including one that finds nothing to merge, also removes the table's expired snapshots and deletes the files only they used. **This cannot be undone**: an expired snapshot can no longer be queried.
+
+- **What expires** is the Iceberg spec's rule, with the table's own `history.expire.max-snapshot-age-ms`, `history.expire.min-snapshots-to-keep` and `history.expire.max-ref-age-ms`, and each branch's and tag's own settings. Where a table sets none, snapshots over 5 days old go. The current snapshot always stays, and so does every snapshot a remaining tag or branch names. No snapshot under a day old goes, whatever the settings say.
+- **What is deleted** is what the expired snapshots used and no remaining one does. Files no snapshot ever used are not looked for.
+- Files go only after the catalog has committed the removal and been read again. If a manifest cannot be read or the commit fails, no file is deleted. If another commit gets in first, nothing is removed until the next `OPTIMIZE`. A file that could not be deleted is reported, and stays in storage unused.
+- A table with `gc.enabled` set to `false` is left alone.
 
 ## Local development
 

@@ -423,6 +423,9 @@ class _ObjectWriter:
                 stream = _catalog_io(protocol).new_output(path).create()
         return _ExplainedStream(stream, location)
 
+    def check(self, location: str) -> None:
+        self._target(location)
+
     def exists(self, location: str) -> bool:
         protocol, path = self._target(location)
         if protocol == "file":
@@ -495,6 +498,18 @@ class IcebergFileIO(FileIO):
 
     def new_output(self, location: str) -> "IcebergOutputFile":
         return IcebergOutputFile(location, self._writer)
+
+    def read(self, location: str) -> bytes:
+        return self._reader.read(location)
+
+    def check_delete(self, location: str) -> None:
+        """Refuse `location` exactly as deleting it would, without deleting it."""
+        self._writer.check(location)
+
+    def delete_expired(self, location: str) -> None:
+        """Delete a file no snapshot uses any more, `keep_files` or not: its commit did
+        land, and has since expired."""
+        self._writer.delete(location)
 
     def delete(self, location: str) -> None:
         if location in _kept_files:

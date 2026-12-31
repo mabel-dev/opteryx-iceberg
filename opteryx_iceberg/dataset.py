@@ -1,8 +1,9 @@
 """IcebergDataset: an Iceberg table as an opteryx_catalog Dataset.
 
-Reads (Tier 1), and the write calls of INSERT, CREATE OR REPLACE TABLE ... AS
-SELECT and TRUNCATE (Tier 2): `open_data_file_writer`, `add_files`,
-`truncate_and_add_files` and `truncate` (opteryx_iceberg.writes). `append` and
+Reads (Tier 1), and the write calls of INSERT, DELETE, UPDATE, MERGE, CREATE OR
+REPLACE TABLE ... AS SELECT, TRUNCATE and OPTIMIZE (Tier 2): `open_data_file_writer`,
+`add_files`, `merge_commit`, `truncate_and_add_files`, `truncate` and
+`compaction_commit` (opteryx_iceberg.writes). `append` and
 other write paths raise NotImplementedError.
 """
 
@@ -697,6 +698,71 @@ class IcebergDataset(Dataset):
                 positions or {},
                 operation.upper(),
                 self.delete_vectors_for,
+            )
+
+    @property
+    def cluster_by_columns(self) -> list[str]:
+        """The columns the table's sort order starts with, which OPTIMIZE sorts by: those
+        before the first one sorted by a transform (`day(ts)`, `bucket(16, id)`), which a
+        list of columns cannot say. OPTIMIZE sorts ascending, whatever the order's
+        direction: the files are as narrow on the key either way, and none is recorded in
+        the metadata as being in the table's order."""
+        metadata = self._table.metadata
+        order = next(
+            (o for o in metadata.sort_orders if o.order_id == metadata.default_sort_order_id), None
+        )
+        snapshot = metadata.current_snapshot()
+        if order is None or snapshot is None:
+            return []
+        # Rows are read with the snapshot's columns, which a later ALTER may have added to.
+        read = metadata.schemas.get(snapshot.schema_id, metadata.schema())
+        names = {field.field_id: field.name for field in read.fields}
+        columns = []
+        for field in order.fields:
+            if field.transform != "identity" or field.source_id not in names:
+                break
+            columns.append(names[field.source_id])
+        return columns
+
+    @property
+    def tracks_row_lineage(self) -> bool:
+        """Whether rows keep an id when they move to another file (format version 3), so
+        that OPTIMIZE carries it."""
+        return self._table.metadata.format_version >= 3
+
+    def row_lineage(self, snapshot_id: int | None = None) -> dict[str, tuple[int, int]]:
+        """{data file: (first row id, sequence number)} (opteryx_iceberg.writes.row_lineage)."""
+        from opteryx_iceberg.writes import row_lineage
+
+        return row_lineage(self._table, self._io, snapshot_id)
+
+    def compaction_commit(
+        self,
+        files=None,
+        retired_files=None,
+        author=None,
+        baseline_snapshot_id: int | None = None,
+        commit_message=None,
+        agent: str | None = None,
+        entries=None,
+        manifest: bytes | None = None,
+    ):
+        """OPTIMIZE's commit: the files the engine wrote, as `manifest`, in place of the
+        data files `retired_files`, in one snapshot (opteryx_iceberg.writes.compact_files).
+        Raises, committing nothing, when they do not hold the same number of rows or when
+        another commit has changed one of the files replaced. Iceberg records no author,
+        message or agent."""
+        from opteryx_iceberg.writes import compact_files
+
+        if files is not None or entries is not None or manifest is None:
+            raise NotImplementedError(
+                "opteryx-iceberg compaction_commit takes the engine's `manifest` only - not "
+                "`files` or `entries`."
+            )
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            self._table = compact_files(
+                self._table, self._io, manifest, list(retired_files or ()), baseline_snapshot_id
             )
 
     def truncate(self, author=None, commit_message=None, commit_truncation: bool = False):

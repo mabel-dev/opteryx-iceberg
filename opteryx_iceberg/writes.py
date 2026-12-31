@@ -1,5 +1,5 @@
 """Tier 2: CREATE SCHEMA, CREATE TABLE [AS SELECT], INSERT, DELETE, UPDATE, MERGE,
-CREATE OR REPLACE TABLE ... AS SELECT and TRUNCATE on an Iceberg table.
+CREATE OR REPLACE TABLE ... AS SELECT, TRUNCATE and OPTIMIZE on an Iceberg table.
 
 Every file is written by rugo: data files by its Parquet writer (through
 opteryx_catalog's `open_data_file_writer_at`, with the Iceberg field-ids in
@@ -76,6 +76,10 @@ NEW_TABLE_VERSION = 2
 # rugo's Parquet writer option that stamps each column's Iceberg field-id into
 # the file's schema - what every Iceberg reader matches columns by.
 PARQUET_FIELD_IDS_OPTION = "field_ids"
+
+# The columns a data file holds when its rows had ids before they were moved into it
+# (format version 3), and the field ids the Iceberg spec reserves for them.
+_ROW_LINEAGE_FIELD_IDS = {"_row_id": 2147483540, "_last_updated_sequence_number": 2147483539}
 
 # Opteryx physical type -> Iceberg type, as the spec spells it, for the types this
 # writer maps exactly. Anything else is refused at CREATE TABLE, never written in
@@ -193,6 +197,8 @@ def data_file_json(row: dict, physical_by_field_id: dict) -> dict:
     maxs = row.get("max_values") or [None] * len(field_ids)
     null_counts = row.get("null_counts") or [None] * len(field_ids)
     for field_id, low, high, null_count in zip(field_ids, mins, maxs, null_counts, strict=True):
+        if field_id in _ROW_LINEAGE_FIELD_IDS.values():
+            continue  # not a column of the table
         physical = physical_by_field_id.get(field_id)
         if physical is None:
             raise ValueError(
@@ -458,35 +464,66 @@ def open_data_file_writer(
 
     refuse_unwritable(table)
     field_id_by_name = {field.name: field.field_id for field in table.metadata.schema().fields}
+    if table.metadata.format_version >= 3:
+        field_id_by_name = _ROW_LINEAGE_FIELD_IDS | field_id_by_name
     options = dict(WRITE_PARQUET_OPTIONS if write_options is None else write_options)
-    options[PARQUET_FIELD_IDS_OPTION] = field_id_by_name
-    writer = open_data_file_writer_at(
-        IcebergFileIO(io.properties, io.policy),
-        _location(table),
-        field_id_by_name,
-        sorted_by=sorted_by,
-        sorted_descending=sorted_descending,
-        write_options=options,
-        statistics=statistics,
-    )
-    return _TypeCheckedWriter(writer, table)
+
+    def open_with(names: set[str]):
+        field_ids = {name: i for name, i in field_id_by_name.items() if name in names}
+        return open_data_file_writer_at(
+            IcebergFileIO(io.properties, io.policy),
+            _location(table),
+            field_ids,
+            sorted_by=sorted_by,
+            sorted_descending=sorted_descending,
+            write_options={**options, PARQUET_FIELD_IDS_OPTION: field_ids},
+            statistics=statistics,
+        )
+
+    return _TypeCheckedWriter(open_with, table)
 
 
 class _TypeCheckedWriter:
     """A data file writer that refuses a row group whose column types are not the
     table's. CREATE OR REPLACE ... AS SELECT keeps the table's schema and the
     engine compares column NAMES only, so without this a changed type commits a
-    file the table's schema does not describe, which no reader can read."""
+    file the table's schema does not describe, which no reader can read.
 
-    def __init__(self, writer, table):
-        self._writer = writer
+    The file is opened, by `open_with(column names)`, when the first rows come: the
+    Parquet writer takes the field ids of the file's columns and no others, and only the
+    rows say which those are. A compaction's carry row ids, and lack a column added to
+    the table since its files were written."""
+
+    def __init__(self, open_with, table):
+        self._writer = None
+        self._open_with = open_with
+        self.location = _location(table)
         self._name = table.name
         self._types = _column_types(table)
+        self._required = {f.name for f in table.metadata.schema().fields if f.required}
 
     def __getattr__(self, attribute):
+        if self._writer is None:
+            raise AttributeError(f"{attribute}: no rows written yet")
         return getattr(self._writer, attribute)
 
+    def abort(self) -> None:
+        if self._writer is not None:
+            self._writer.abort()
+
+    def _open(self, names: set[str]) -> None:
+        missing = self._required - names
+        if missing:
+            raise ValueError(
+                f"Iceberg table {self._name}: the rows to write have no {sorted(missing)}, which "
+                "the table requires."
+            )
+        self._types = {name: wanted for name, wanted in self._types.items() if name in names}
+        self._writer = self._open_with(names)
+
     def write_row_group(self, morsel) -> None:
+        if self._writer is None:
+            self._open({name.decode() for name in morsel.column_names})
         for name, wanted in self._types.items():
             column = morsel._cxx_column(name)
             if not _same_type(column, wanted):
@@ -533,21 +570,27 @@ def _parent_manifest_files(table, parent, io) -> list[dict]:
     """The parent snapshot's manifest-list rows that still hold a live file. A
     manifest of DELETED entries only describes the snapshot that wrote it, so it
     is not carried into the next one."""
+    if parent is None:
+        return []
+    rows = _listed_manifests(table.metadata.format_version, parent, io)
+    return [row for row in rows if row["added_files_count"] or row["existing_files_count"]]
+
+
+def _listed_manifests(format_version: int, snapshot, io) -> list[dict]:
+    """Every row of the snapshot's manifest list."""
     from rugo.avro import read_avro
 
     from opteryx_iceberg.fileio import _ObjectReader
 
-    if parent is None:
-        return []
     rows = []
-    schema = _MANIFEST_FILE_SCHEMAS[table.metadata.format_version]
+    schema = _MANIFEST_FILE_SCHEMAS[format_version]
     names = _names(schema)
-    data = _ObjectReader(io.properties, io.policy).read(parent.manifest_list)
+    data = _ObjectReader(io.properties, io.policy).read(snapshot.manifest_list)
     with read_avro(data, columns=names, reader_schema=schema, max_threads=1) as reader:
         for morsel in reader:
             columns = [morsel.column(name).to_pylist() for name in names]
             rows.extend(dict(zip(names, row)) for row in zip(*columns))
-    return [row for row in rows if row["added_files_count"] or row["existing_files_count"]]
+    return rows
 
 
 # manifest entry status
@@ -1266,6 +1309,163 @@ def merge_files(
         keeps_deletes |= content == _DELETES and any(entry.status == _EXISTING for entry in after)
     summary = _summary(parent, new, False, keeps_deletes)
     return _commit_staged(table, staged, parent, new, carried, summary, rows, statement, upgrade)
+
+
+# ── OPTIMIZE ──────────────────────────────────────────────────────────────────
+
+def row_lineage(table, io, snapshot_id: int | None) -> dict[str, tuple[int, int]]:
+    """{data file, as the engine names it: (its first row id, its sequence number)} for the
+    files of a version 3 snapshot. A row whose file does not state them has the id
+    `first row id + position in the file` and was last changed by that commit. The first
+    row id is -1 for a file whose rows have no ids yet: the table was upgraded to version 3
+    and nothing has been committed since."""
+    from opteryx_iceberg.dataset import _reader_path
+
+    snapshot = None if snapshot_id is None else table.metadata.snapshot_by_id(snapshot_id)
+    listed = _parent_manifest_files(table, snapshot, io)
+    data = [listing for listing in listed if listing["content"] == _DATA]
+    with ThreadPoolExecutor() as pool:
+        listed = pool.map(lambda manifest: _entries_of(table, manifest, io, True), data)
+        return {
+            _reader_path(entry.data_file["file_path"]): (
+                -1 if entry.data_file["first_row_id"] is None else entry.data_file["first_row_id"],
+                entry.sequence_number,
+            )
+            for entries in listed
+            for entry in entries
+        }
+
+
+# How often a compaction is committed: again once, on the new head, after a lost race.
+_COMPACTION_ATTEMPTS = 2
+
+
+def compact_files(table, io, manifest: bytes, retired: list[str], baseline: int | None):
+    """Commit, as one "replace" snapshot, the engine's written files in place of the data
+    files `retired`, whose live rows they hold; returns the table after the commit.
+    `retired` are named as the engine reads them, in the snapshot `baseline` it read.
+
+    A commit since then is no obstacle unless it touched one of those files: each must
+    still be in the table with the same rows deleted. So a table taking a steady stream of
+    appends can still be compacted. The rows are counted, and a difference is refused: a
+    compaction changes no row, so one means rows were lost or made up on the way."""
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
+    for attempt in range(1, _COMPACTION_ATTEMPTS + 1):
+        try:
+            return _compact_once(table, io, manifest, set(retired), baseline)
+        except SnapshotRaceError:
+            if attempt == _COMPACTION_ATTEMPTS:
+                raise
+            head = table.metadata.current_snapshot()
+            table = table.catalog.load_table(table.identifier)
+            if table.metadata.current_snapshot() == head:
+                raise  # not a commit that got in first: trying again changes nothing
+
+
+def _compact_once(table, io, manifest: bytes, retired: set[str], baseline: int | None):
+    from opteryx_catalog.exceptions import CompactionInvariantError
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
+    from opteryx_iceberg.dataset import _deleted_rows
+    from opteryx_iceberg.dataset import _reader_path
+    from opteryx_iceberg.manifests import plan_data_files
+
+    refuse_unwritable(table)
+    if not retired:
+        raise ValueError("Iceberg OPTIMIZE: no file to replace.")
+    rows = _manifest_rows(table, manifest, "OPTIMIZE")
+    parent = table.metadata.current_snapshot()
+    read = None if baseline is None else table.metadata.snapshot_by_id(baseline)
+    if parent is None or read is None:
+        raise SnapshotRaceError(
+            f"Iceberg table {table.name} moved on during this OPTIMIZE: snapshot {baseline}, which "
+            "it read, is no longer there."
+        )
+    refuse_changed_columns(table, read)
+
+    def planned(snapshot):
+        return {_reader_path(f.file_path): f for f in plan_data_files(io, snapshot, table.name, {})}
+
+    now = planned(parent)
+    then = now if read.snapshot_id == parent.snapshot_id else planned(read)
+    for path in retired:
+        if path not in then:
+            raise ValueError(f"Iceberg OPTIMIZE: {path} is not a file of snapshot {baseline}.")
+        if path not in now or _deleted_rows(now[path]) != _deleted_rows(then[path]):
+            raise SnapshotRaceError(
+                f"Iceberg table {table.name} moved on during this OPTIMIZE: another commit "
+                f"changed or removed {path}."
+            )
+    live = sum(
+        now[path].record_count - _deleted_rows(now[path]).get("deleted_record_count", 0)
+        for path in retired
+    )
+    written = sum(row["record_count"] for row in rows)
+    if written != live:
+        raise CompactionInvariantError(
+            f"Iceberg OPTIMIZE of {table.name}: {len(retired)} files hold {live} rows and the "
+            f"files written in their place hold {written}. Nothing was committed."
+        )
+
+    # A position delete file goes with the last data file it has rows of.
+    still_applied = {
+        path
+        for name, data_file in now.items()
+        if name not in retired and data_file.position_deletes is not None
+        for path in data_file.position_deletes.paths
+    }
+    spent = {
+        path
+        for name in retired
+        if now[name].position_deletes is not None
+        for path in now[name].position_deletes.paths
+    } - still_applied
+
+    def goes(content, data_file) -> bool:
+        if content == _DATA:
+            return _reader_path(data_file["file_path"]) in retired
+        if _is_vector(data_file):
+            return _reader_path(data_file["referenced_data_file"]) in retired
+        return data_file["file_path"] in spent
+
+    listed = _parent_manifest_files(table, parent, io)
+    # Every manifest that names a file which goes is written again, all of them as one, so
+    # compacting the files of many small commits leaves one manifest and not one of each.
+    merged = {_DATA: _added(table, rows), _DELETES: []}
+    carried, keeps_deletes = [], False
+    held = _live_entries(table, listed, io, position_deletes=True)
+    for listing, entries in zip(listed, held, strict=True):
+        content = listing["content"]
+        after = [
+            replace(entry, status=_DELETED) if goes(content, entry.data_file) else entry
+            for entry in entries
+        ]
+        if after == entries:
+            carried.append(listing)
+        else:
+            merged[content] += after
+        keeps_deletes |= content == _DELETES and any(entry.status == _EXISTING for entry in after)
+    new = [(content, entries) for content, entries in merged.items() if entries]
+    summary = _summary(parent, new, False, keeps_deletes) | {"operation": "replace"}
+    staged = _StagedSnapshot(table, io)
+    return _commit_staged(table, staged, parent, new, carried, summary, rows, "OPTIMIZE")
+
+
+def refuse_changed_columns(table, read) -> None:
+    """Refuse a compaction of rows read under a schema whose columns are not all still
+    the table's. The files written say which columns they hold by the ids those NAMES have
+    now, so a dropped column's values would come back as another's. A column added since
+    is no obstacle: the files lack it, as the ones they replace do."""
+    metadata = table.metadata
+    schema = metadata.schemas.get(read.schema_id, metadata.schema())
+    current = {f.field_id: (f.name, f.field_type) for f in metadata.schema().fields}
+    changed = [f.name for f in schema.fields if current.get(f.field_id) != (f.name, f.field_type)]
+    if changed:
+        raise NotImplementedError(
+            f"opteryx-iceberg cannot OPTIMIZE {table.name} yet: columns {changed} were dropped, "
+            "renamed or changed since its last commit. It can be compacted after the next write."
+        )
 
 
 # ── CREATE TABLE ... AS SELECT ────────────────────────────────────────────────

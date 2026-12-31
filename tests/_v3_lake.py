@@ -70,6 +70,11 @@ def lake(tmp_path, monkeypatch):
 class Lake:
     def __init__(self, root):
         self.service = Service(root)
+        self.connect()
+        self.run("CREATE SCHEMA {ws}.ns")
+
+    def connect(self, **settings):
+        """Name the catalog as a new workspace, with `settings` of its own."""
         self.name = f"v3_{uuid.uuid4().hex[:8]}"
         register_workspace(
             self.name,
@@ -78,10 +83,9 @@ class Lake:
             catalog_type="rest",
             uri=self.service.uri,
             warehouse="w",
-            access="read_write",
+            **{"access": "read_write", **settings},
         )
         self.session = opteryx.session(user="tests")
-        self.run("CREATE SCHEMA {ws}.ns")
 
     def run(self, sql):
         rows = []

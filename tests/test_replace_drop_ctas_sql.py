@@ -381,3 +381,30 @@ def test_a_refused_commit_leaves_no_file(filled, monkeypatch, statement):
         filled.run(STATEMENTS[statement])
     assert filled.files(".parquet") == data
     assert filled.files(".avro") == metadata
+
+
+# ── OPTIMIZE, where pyiceberg makes the commit (test_optimize_sql.py has the rest) ────
+
+
+def test_optimize(filled):
+    before = sorted(filled.rows("SELECT id, name FROM {ws}.ns.t"))
+    filled.run("OPTIMIZE TABLE {ws}.ns.t")
+    assert sorted(filled.rows("SELECT id, name FROM {ws}.ns.t")) == before
+    table = filled.table()
+    assert len(list(table.scan().plan_files())) == 1
+    assert table.current_snapshot().summary.operation.value == "replace"
+    read = table.scan().to_arrow().to_pylist()
+    assert sorted((row["id"], row["name"]) for row in read) == before
+
+
+def test_a_refused_optimize_leaves_no_file(filled, monkeypatch):
+    data, metadata = filled.files(".parquet"), filled.files(".avro")
+
+    def refuse(self, *args):
+        raise CommitFailedException("requirement failed")
+
+    monkeypatch.setattr(SqlCatalog, "commit_table", refuse)
+    with pytest.raises(Exception, match="requirement failed|Another writer"):
+        filled.run("OPTIMIZE TABLE {ws}.ns.t")
+    assert filled.files(".parquet") == data
+    assert filled.files(".avro") == metadata
