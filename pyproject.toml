@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opteryx-iceberg"
-version = "0.2.11"
+version = "0.2.12"
 description = "Apache Iceberg Metastore/FileIO backend for Opteryx: reads, CREATE TABLE and INSERT"
 readme = { file = "README.md", content-type = "text/markdown" }
 authors = [
@@ -26,15 +26,15 @@ classifiers = [
 urls = { "Homepage" = "https://github.com/mabel-dev/opteryx-iceberg" }
 requires-python = ">=3.11"
 dependencies = [
-    "opteryx-catalog>=0.4.226",
-    "opteryx-core>=26.12.4109",
+    "opteryx-catalog>=0.4.233",
+    "opteryx-core>=26.12.4123",
     "requests==2.*",
 ]
 
 [project.optional-dependencies]
 # Writing to S3 goes through opteryx-catalog's S3FileIO, which needs boto3.
 s3 = [
-    "opteryx-catalog[s3]>=0.4.226",
+    "opteryx-catalog[s3]>=0.4.233",
 ]
 # SQL, Hive and Glue catalogs. A REST catalog needs nothing more.
 pyiceberg = [
