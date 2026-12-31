@@ -5,13 +5,14 @@ import json
 import random
 
 import opteryx
+import pyarrow.parquet as pq
 import pyroaring
 import pytest
 from _synthetic_deletes import commit
-from _synthetic_deletes import delete_file
 from _synthetic_deletes import deletion_vector
 from _synthetic_deletes import snapshot_with_deletes
 from _synthetic_deletes import write_deletion_vectors
+from _synthetic_deletes import write_position_deletes
 from _v3_lake import DELETED
 from _v3_lake import EXISTING
 from _v3_lake import check_lineage
@@ -46,6 +47,8 @@ def vectors(table):
             if entry["status"] == DELETED:
                 continue
             f = entry["data_file"]
+            if f["content_offset"] is None:
+                continue  # a version 2 delete file
             with open(f["file_path"].removeprefix("file://"), "rb") as handle:
                 data = handle.read()
             assert len(data) == f["file_size_in_bytes"]
@@ -243,15 +246,146 @@ def test_a_failed_change_leaves_the_table_and_no_files(lake):
     assert sorted(p for p in lake.service.root.rglob("*") if p.is_file()) == before
 
 
-def test_a_table_with_version_2_delete_files_is_refused(lake):
+# ── version 2 delete files ────────────────────────────────────────────────────
+
+
+def delete_files(table):
+    """The position delete files of the current snapshot, {path: status}."""
+    return {
+        e["data_file"]["file_path"]: e["status"]
+        for m in manifests(table)[0]
+        if m["content"] == 1
+        for e in entries(table, m)[0]
+        if e["data_file"]["file_format"] == "PARQUET"
+    }
+
+
+@pytest.fixture
+def with_delete_files(lake):
+    """Rows 1-3 and 4-6 in two files; row 1 deleted by a delete file of the first data
+    file only, rows 2 and 5 by one of both. Returns (lake, the two delete files)."""
     lake.create(version=2)
-    lake.insert(1, 2)
+    lake.insert(1, 2, 3)
+    lake.insert(4, 5, 6)
     table = lake.table()
-    (path,) = [task.file.file_path for task in table.scan().plan_files()]
-    commit(table, snapshot_with_deletes(table, [(delete_file(path, partition=()), 9)]))
-    with pytest.raises(Exception, match="merge-on-read"):
-        lake.run("DELETE FROM {ws}.ns.t WHERE id = 1")
-    assert lake.table().metadata.format_version == 2
+    first, second = sorted(row_paths(table), key=row_paths(table).get)
+    own = write_position_deletes(table, [(first, 0)], path_bounds=(first, first))
+    both = write_position_deletes(table, [(first, 1), (second, 1)])
+    commit(table, snapshot_with_deletes(table, [(own, None), (both, None)]))
+    assert rows(lake) == named(3, 4, 6)
+    return lake, own.file_path, both.file_path
+
+
+def row_paths(table):
+    """{data file: its first id}"""
+    paths = [task.file.file_path for task in table.scan().plan_files()]
+    return {p: pq.read_table(p.removeprefix("file://"))["id"][0].as_py() for p in paths}
+
+
+def test_position_deletes_are_carried_into_the_vector(with_delete_files):
+    lake, own, both = with_delete_files
+    lake.run("UPDATE {ws}.ns.t SET name = 'new' WHERE id = 3")
+    # the first data file has no row left: it goes, and with it the delete file of it alone
+    assert rows(lake) == [(3, "new"), *named(4, 6)]
+    assert updates(lake)[0] == "upgrade-format-version"
+    assert vectors(lake.table()) == {}
+    assert delete_files(lake.table()) == {own: DELETED, both: EXISTING}
+
+    lake.run("DELETE FROM {ws}.ns.t WHERE id = 6")
+    assert rows(lake) == [(3, "new"), *named(4)]
+    table = lake.table()
+    assert list(vectors(table).values()) == [[1, 2]]  # row 5, from the delete file, and row 6
+    assert delete_files(table)[both] == EXISTING  # it may have rows of another data file
+    check_lineage(table)
+
+    lake.run("DELETE FROM {ws}.ns.t WHERE id = 4")
+    assert rows(lake) == [(3, "new")]
+    assert lake.run("SELECT COUNT(*) FROM {ws}.ns.t") == [(1,)]
+
+
+def test_files_spelled_as_hadoop_spells_them(lake):
+    """Spark names a local file file:/x, also in a table whose location is file:///x."""
+    lake.create(version=2)
+    location = lake.table().metadata.location
+    assert location.startswith("file:///")
+    lake.edit(lambda metadata: metadata.update(location=location.replace("file://", "file:")))
+    lake.insert(*range(10))
+    lake.insert(*range(10, 20))
+    table = lake.table()
+    files = sorted(task.file.file_path for task in table.scan().plan_files())
+    assert len(files) == 2 and all(f.startswith("file:/") and "//" not in f for f in files)
+    commit(
+        table,
+        snapshot_with_deletes(
+            table, [(write_position_deletes(table, [(f, 0) for f in files]), None)]
+        ),
+    )
+    assert lake.ids() == [*range(1, 10), *range(11, 20)]
+
+    lake.edit(lambda metadata: metadata.update(location=location))
+    lake.run("DELETE FROM {ws}.ns.t WHERE id IN (3, 14)")
+    lake.run("UPDATE {ws}.ns.t SET name = 'x' WHERE id = 5")
+    kept = [i for i in range(20) if i not in (0, 3, 10, 14)]
+    assert rows(lake) == [(i, "x" if i == 5 else f"n{i}") for i in kept]
+    # the vectors name the data files exactly as the manifests do
+    assert sorted(vectors(lake.table())) == files
+
+
+def test_a_delete_file_of_one_data_file_is_replaced_by_its_vector(lake):
+    lake.create(version=2)
+    lake.insert(1, 2, 3)
+    lake.insert(4, 5, 6)
+    table = lake.table()
+    first, second = sorted(row_paths(table), key=row_paths(table).get)
+    one, other = (write_position_deletes(table, [(p, 0)], path_bounds=(p, p)) for p in (first, second))
+    commit(table, snapshot_with_deletes(table, [(one, None), (other, None)]))
+    lake.run("DELETE FROM {ws}.ns.t WHERE id = 2")
+    assert rows(lake) == named(3, 5, 6)
+    table = lake.table()
+    assert vectors(table) == {first: [0, 1]}
+    assert delete_files(table) == {one.file_path: DELETED, other.file_path: EXISTING}
+    summary = table.current_snapshot().summary
+    assert (summary["removed-delete-files"], summary["removed-position-delete-files"]) == ("1", "1")
+    assert (summary["added-dvs"], summary["removed-position-deletes"]) == ("1", "1")
+    assert summary.additional_properties.get("removed-dvs") is None
+
+    lake.run("DELETE FROM {ws}.ns.t WHERE id = 5")
+    assert rows(lake) == named(3, 6)
+    assert vectors(lake.table()) == {first: [0, 1], second: [0, 1]}
+
+
+def test_merge_over_position_deletes(with_delete_files):
+    lake, _, _ = with_delete_files
+    lake.run(
+        "MERGE INTO {ws}.ns.t AS t USING (SELECT * FROM (VALUES (1, 'back'), (4, 'gone'), (6, 'six')) "
+        "AS v(id, name)) AS s ON t.id = s.id "
+        "WHEN MATCHED AND s.name = 'gone' THEN DELETE "
+        "WHEN MATCHED THEN UPDATE SET name = s.name "
+        "WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)"
+    )
+    assert rows(lake) == [(1, "back"), (3, "n3"), (6, "six")]
+    check_lineage(lake.table())
+
+
+def test_a_row_a_delete_file_already_deleted_is_a_lost_race(with_delete_files):
+    lake, _, _ = with_delete_files
+    first = min(row_paths(lake.table()).items(), key=lambda item: item[1])[0]
+    metastore = UnrestrictedIcebergMetastore(
+        lake.name, catalog_type="rest", uri=lake.service.uri, warehouse="w", access="read_write"
+    )
+    with pytest.raises(SnapshotRaceError, match="changed 1 of the same rows"):
+        metastore.load_dataset("ns.t").merge_commit(
+            manifest=encode_parquet_manifest([]),
+            positions={first.removeprefix("file://"): [1, 2]},
+        )
+    assert rows(lake) == named(3, 4, 6)
+
+
+def test_the_contents_of_a_table_with_position_deletes_are_not_replaced(with_delete_files):
+    lake, _, _ = with_delete_files
+    with pytest.raises(Exception, match="delete files that are not deletion vectors"):
+        lake.run("TRUNCATE TABLE {ws}.ns.t")
+    assert rows(lake) == named(3, 4, 6)
 
 
 def test_a_table_it_cannot_make_sense_of_is_not_changed(lake):

@@ -8,6 +8,7 @@ other write paths raise NotImplementedError.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -24,7 +25,9 @@ from opteryx_catalog.exceptions import SnapshotMissingError
 
 from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
+from opteryx_iceberg.manifests import ManifestDataFile
 from opteryx_iceberg.manifests import plan_data_files
+from opteryx_iceberg.manifests import read_position_deletes
 from opteryx_iceberg.metadata import NESTED_TYPES
 from opteryx_iceberg.metadata import DecimalType
 from opteryx_iceberg.metadata import FixedType
@@ -497,7 +500,6 @@ class IcebergDataset(Dataset):
             # identity (`data_filesystem`), a manifest can name any file a metadata
             # read could.
             self._io.policy.check(data_file.file_path)
-            vector = data_file.deletion_vector
             yield {
                 "file_path": _reader_path(data_file.file_path),
                 "file_format": data_file.file_format,
@@ -507,24 +509,16 @@ class IcebergDataset(Dataset):
                 "min_values": data_file.min_values,
                 "max_values": data_file.max_values,
                 "null_counts": data_file.null_counts,
-                **(
-                    {}
-                    if vector is None
-                    else {
-                        "delete_file_path": vector.path,
-                        "deleted_record_count": vector.cardinality,
-                        "delete_content_offset": vector.offset,
-                        "delete_content_size": vector.size,
-                    }
-                ),
+                **_deleted_rows(data_file),
                 # No min_k_hashes/histogram_counts - Iceberg manifests
                 # carry no equivalent sketch stats.
             }
 
     def delete_vectors_for(self, entries: Iterable[Any]) -> dict[str, memoryview]:
         """The deleted row positions of each of `entries` - manifest rows this dataset
-        served, each naming a deletion vector by file, offset and size - as ascending
-        uint32 (see `Dataset.delete_vectors_for`).
+        served, each naming a deletion vector by file, offset and size, or its position
+        delete files (`_deleted_rows`) - as ascending uint32 (see
+        `Dataset.delete_vectors_for`).
 
         One read per vector, those of a Puffin file together and the files in parallel;
         the footer is not read, since the manifest says where each vector is and a
@@ -532,7 +526,11 @@ class IcebergDataset(Dataset):
         from rugo.puffin import read_deletion_vector
 
         by_file: dict[str, list] = {}
+        in_delete_files = []
         for entry in entries:
+            if entry["delete_file_path"].startswith("{"):
+                in_delete_files.append(entry)
+                continue
             if entry.get("delete_content_offset") is None or entry.get("delete_content_size") is None:
                 raise ValueError(
                     f"{entry['file_path']} of {self.identifier} has deleted rows but its "
@@ -547,7 +545,7 @@ class IcebergDataset(Dataset):
             )
             return [(e, blob) for e, blob in zip(wanted, blobs, strict=True)]
 
-        positions = {}
+        positions = self._position_deletes_for(in_delete_files)
         with ThreadPoolExecutor() as pool:
             for found in pool.map(read, by_file.items()):
                 for entry, blob in found:
@@ -560,6 +558,23 @@ class IcebergDataset(Dataset):
                             f"The deleted rows of {entry['file_path']} in {self.identifier} "
                             f"cannot be read from {entry['delete_file_path']}: {err}"
                         ) from err
+        return positions
+
+    def _position_deletes_for(self, entries: list) -> dict[str, memoryview]:
+        """`delete_vectors_for`, of the entries that name position delete files."""
+        named = [json.loads(entry["delete_file_path"]) for entry in entries]
+        found = read_position_deletes(
+            self._io, [(deletes["data_file"], deletes["position_deletes"]) for deletes in named]
+        )
+        positions = {}
+        for entry, (rows, _) in zip(entries, found, strict=True):
+            if len(rows) != entry["deleted_record_count"]:
+                raise ValueError(
+                    f"{entry['file_path']} of {self.identifier} was planned with "
+                    f"{entry['deleted_record_count']} deleted rows, and its position delete "
+                    f"files now hold {len(rows)}."
+                )
+            positions[entry["file_path"]] = rows
         return positions
 
     def append(self, table):
@@ -699,6 +714,31 @@ class IcebergDataset(Dataset):
             self._table = truncate_table(self._table, self._io)
 
 
+def _deleted_rows(data_file: ManifestDataFile) -> dict:
+    """The opteryx manifest's columns for `data_file`'s deleted rows, none without any.
+
+    `delete_file_path` is a Puffin file, with the vector's place in it, or, for position
+    delete files, JSON: there may be several, and their rows name the data file by the
+    location Iceberg has for it, which `file_path` may not be (`_reader_path`)."""
+    if data_file.deletion_vector is not None:
+        vector = data_file.deletion_vector
+        return {
+            "delete_file_path": vector.path,
+            "deleted_record_count": vector.cardinality,
+            "delete_content_offset": vector.offset,
+            "delete_content_size": vector.size,
+        }
+    if data_file.position_deletes is not None:
+        deletes = data_file.position_deletes
+        return {
+            "delete_file_path": json.dumps(
+                {"data_file": data_file.file_path, "position_deletes": deletes.paths}
+            ),
+            "deleted_record_count": deletes.cardinality,
+        }
+    return {}
+
+
 def _reader_path(file_path: str) -> str:
     """Iceberg's location -> the form opteryx-core's reader can open.
 
@@ -708,7 +748,7 @@ def _reader_path(file_path: str) -> str:
     and "" to a filesystem) but its local filesystem is the plain-OS-path
     branch: MemoryMappedFile mmaps the string as given, and rugo's C++ reader
     raises "RuntimeError: Cannot open file: file:///..." on a path that still
-    carries the scheme. Only "file://" is rewritten - "gs://" and "s3://"
+    carries the scheme. Only "file:" is rewritten - "gs://" and "s3://"
     locations are the form their readers want and are passed through
     untouched.
 
@@ -717,9 +757,12 @@ def _reader_path(file_path: str) -> str:
     and must reach the reader as a space. A "file://host/path" authority other
     than "localhost" is a remote share this reader cannot open, so it is left
     alone rather than silently reinterpreted as a local path.
+
+    Hadoop (so Spark) spells a local file "file:/path", with one slash, and does
+    not percent-encode it: a "%2F" there is in the file's name.
     """
     if not file_path.startswith("file://"):
-        return file_path
+        return file_path.removeprefix("file:") if file_path.startswith("file:/") else file_path
     parsed = urlparse(file_path)
     if parsed.netloc not in ("", "localhost"):
         return file_path

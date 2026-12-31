@@ -5,8 +5,8 @@ manifests read with rugo's Avro reader - against pyiceberg's own
 Real tables (v1, v2, a v1 table upgraded to v2 so one snapshot mixes v1 and v2
 manifests, copy-on-write deletes leaving EXISTING and DELETED entries) are
 compared snapshot by snapshot. Merge-on-read is driven by synthetic delete
-manifests (tests/_synthetic_deletes.py): pyiceberg's planner decides whether a
-delete applies, and the planner here must refuse exactly when it does.
+manifests (tests/_synthetic_deletes.py): pyiceberg's planner decides which delete
+files apply to which data files, and the planner here must read exactly those.
 """
 
 import os
@@ -20,10 +20,12 @@ from _synthetic_deletes import commit
 from _synthetic_deletes import delete_file
 from _synthetic_deletes import deletion_vector
 from _synthetic_deletes import snapshot_with_deletes
+from _synthetic_deletes import write_position_deletes
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.conversions import from_bytes
 from pyiceberg.expressions import EqualTo
 from pyiceberg.manifest import DataFileContent
+from pyiceberg.manifest import FileFormat
 from pyiceberg.partitioning import PartitionField
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
@@ -34,6 +36,7 @@ from pyiceberg.types import LongType
 from pyiceberg.types import NestedField
 from pyiceberg.types import StringType
 
+from opteryx_iceberg import manifests
 from opteryx_iceberg.dataset import _column_type
 from opteryx_iceberg.fileio import AnyLocation
 from opteryx_iceberg.fileio import IcebergFileIO
@@ -170,7 +173,7 @@ def test_v1_table_upgraded_to_v2_mixes_manifest_versions(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Merge-on-read: refuse exactly when pyiceberg attaches a delete file.
+# Merge-on-read: apply exactly the position delete files pyiceberg attaches.
 
 
 @pytest.fixture
@@ -192,53 +195,62 @@ def _c0_paths(table):
     )
 
 
-def _decide(table, snapshot):
-    """'refused' or 'read' from both planners - they must agree."""
-    oracle = ManifestGroupPlanner(table.metadata, table.io).plan_files(
-        snapshot.manifests(table.io)
-    )
-    expected = "refused" if any(task.delete_files for task in oracle) else "read"
-    try:
+@pytest.fixture
+def decide(monkeypatch):
+    """How many data files a snapshot's position delete files apply to, once both
+    planners agree on which apply to which. The delete files need not exist."""
+
+    def decide(table, snapshot):
+        oracle = ManifestGroupPlanner(table.metadata, table.io).plan_files(
+            snapshot.manifests(table.io)
+        )
+        expected = {
+            task.file.file_path: sorted(d.file_path for d in task.delete_files)
+            for task in oracle
+            if task.delete_files
+        }
+        matched = {}
+
+        def apply(io, identifier, found):
+            matched.update({f.file_path: sorted(maybe + sure) for f, maybe, sure in found})
+
+        monkeypatch.setattr(manifests, "_apply_position_deletes", apply)
         got = _plan(table, snapshot)
-        decided = "read"
-    except NotImplementedError as refusal:
-        assert "merge-on-read" in str(refusal)
-        assert "deleted rows as live data" in str(refusal)
-        decided = "refused"
-    assert decided == expected
-    if decided == "read":
+        assert matched == expected
         assert [_summary(d) for d in got] == [_expected(table, task.file) for task in oracle]
-    return decided
+        return len(matched)
+
+    return decide
 
 
-def test_position_delete_in_the_partition_is_refused(partitioned):
+def test_position_delete_in_the_partition_applies(partitioned, decide):
     snap = snapshot_with_deletes(partitioned, [(delete_file("d.parquet", ("c0",)), None)])
-    assert _decide(partitioned, snap) == "refused"
+    assert decide(partitioned, snap) == 2
 
 
-def test_position_delete_in_another_partition_reads(partitioned):
+def test_position_delete_in_another_partition_does_not_apply(partitioned, decide):
     snap = snapshot_with_deletes(partitioned, [(delete_file("d.parquet", ("zz",)), None)])
-    assert _decide(partitioned, snap) == "read"
+    assert decide(partitioned, snap) == 0
 
 
-def test_position_delete_older_than_some_data_still_applies_to_older_data(partitioned):
+def test_position_delete_older_than_some_data_still_applies_to_older_data(partitioned, decide):
     # Entry sequence number 1: applies to the first append's c0 file (seq 1),
     # not the second's (seq 2).
     snap = snapshot_with_deletes(partitioned, [(delete_file("d.parquet", ("c0",)), 1)])
-    assert _decide(partitioned, snap) == "refused"
+    assert decide(partitioned, snap) == 1
 
 
-def test_delete_manifest_older_than_every_data_file_is_not_opened(partitioned):
+def test_delete_manifest_older_than_every_data_file_is_not_opened(partitioned, decide):
     # The manifest's sequence number (0) is below every data file's, so it is
     # skipped unopened - even though its entry claims sequence number 2, which
     # would apply to the second append's files had it been read.
     snap = snapshot_with_deletes(
         partitioned, [(delete_file("d.parquet", ("c0",)), 2)], manifest_sequence_number=0
     )
-    assert _decide(partitioned, snap) == "read"
+    assert decide(partitioned, snap) == 0
 
 
-def test_inherited_data_sequence_numbers_decide_the_match(tmp_path):
+def test_inherited_data_sequence_numbers_decide_the_match(tmp_path, decide):
     # pyiceberg writes ADDED entries with a null sequence number, inherited from
     # the manifest list. c0's only file is in the second append (seq 2), so a
     # delete at seq 1 predates it; read without inheritance it would be seq 0
@@ -249,45 +261,45 @@ def test_inherited_data_sequence_numbers_decide_the_match(tmp_path):
     table.append(_batch(0, cats=("c1",)))
     table.append(_batch(1, cats=("c0",)))
     snap = snapshot_with_deletes(table, [(delete_file("d.parquet", ("c0",)), 1)])
-    assert _decide(table, snap) == "read"
+    assert decide(table, snap) == 0
 
 
-def test_position_delete_naming_a_data_file_is_refused(partitioned):
+def test_position_delete_naming_a_data_file_applies_to_it_only(partitioned, decide):
     target = _c0_paths(partitioned)[0]
     snap = snapshot_with_deletes(
         partitioned, [(delete_file("d.parquet", ("zz",), path_bounds=(target, target)), None)]
     )
-    assert _decide(partitioned, snap) == "refused"
+    assert decide(partitioned, snap) == 1
 
 
-def test_position_delete_naming_an_absent_file_reads(partitioned):
+def test_position_delete_naming_an_absent_file_does_not_apply(partitioned, decide):
     gone = "file:///nowhere/gone.parquet"
     snap = snapshot_with_deletes(
         partitioned, [(delete_file("d.parquet", ("c0",), path_bounds=(gone, gone)), None)]
     )
-    assert _decide(partitioned, snap) == "read"
+    assert decide(partitioned, snap) == 0
 
 
-def test_position_delete_whose_path_bounds_exclude_the_data_reads(partitioned):
+def test_position_delete_whose_path_bounds_exclude_the_data_does_not_apply(partitioned, decide):
     snap = snapshot_with_deletes(
         partitioned, [(delete_file("d.parquet", ("c0",), path_bounds=("a", "b")), None)]
     )
-    assert _decide(partitioned, snap) == "read"
+    assert decide(partitioned, snap) == 0
 
 
-def test_position_delete_whose_path_bounds_cover_the_data_is_refused(partitioned):
+def test_position_delete_whose_path_bounds_cover_the_data_applies(partitioned, decide):
     paths = _c0_paths(partitioned)
     snap = snapshot_with_deletes(
         partitioned, [(delete_file("d.parquet", ("c0",), path_bounds=(paths[0], paths[-1] + "~")), None)]
     )
-    assert _decide(partitioned, snap) == "refused"
+    assert decide(partitioned, snap) == 2
 
 
-def test_empty_delete_file_is_ignored(partitioned):
+def test_empty_delete_file_is_ignored(partitioned, decide):
     snap = snapshot_with_deletes(
         partitioned, [(delete_file("d.parquet", ("c0",), record_count=0), None)]
     )
-    assert _decide(partitioned, snap) == "read"
+    assert decide(partitioned, snap) == 0
 
 
 def test_equality_delete_is_refused(partitioned):
@@ -306,7 +318,7 @@ def test_equality_delete_is_refused(partitioned):
 
 def test_committed_merge_on_read_snapshot_is_current(partitioned):
     """`commit` really makes the synthetic snapshot current - the end-to-end
-    refusal test in test_remote_read_surface.py depends on it."""
+    test in test_remote_read_surface.py depends on it."""
     snap = snapshot_with_deletes(partitioned, [(delete_file("d.parquet", ("c0",)), None)])
     commit(partitioned, snap)
     assert partitioned.current_snapshot().snapshot_id == snap.snapshot_id
@@ -352,13 +364,45 @@ def test_deletion_vector_of_the_data_files_own_commit_applies_and_an_older_one_d
 
 
 def test_deletion_vector_supersedes_position_delete_files(partitioned):
-    paths = _c0_paths(partitioned)
-    old = delete_file("d.parquet", ("c0",), version=3)
-    vectors = [(deletion_vector(WHERE, p, ("c0",)), None) for p in paths]
-    assert [_vectors(partitioned, [(old, None), *vectors])[p] for p in paths] == [WHERE, WHERE]
-    # One of the two files has no vector, so the position delete file still applies to it.
-    with pytest.raises(NotImplementedError, match="merge-on-read delete files"):
-        _vectors(partitioned, [(old, None), vectors[0]])
+    first, second = _c0_paths(partitioned)
+    rows = [(first, 1), (second, 1), (second, 0)]
+    old = write_position_deletes(partitioned, rows, ("c0",), version=3)
+    vector = (deletion_vector(WHERE, first, ("c0",)), None)
+    snap = snapshot_with_deletes(partitioned, [(old, None), vector], version=3)
+    got = {d.file_path: d for d in _plan(partitioned, snap)}
+    assert got[first].deletion_vector and got[first].position_deletes is None
+    assert got[second].deletion_vector is None and got[second].position_deletes.cardinality == 2
+
+
+def test_only_the_data_files_a_delete_file_has_rows_of_are_marked(partitioned):
+    first, second = _c0_paths(partitioned)
+    deletes = [
+        write_position_deletes(partitioned, [(first, 3), (first, 3), ("file:///gone", 9)], ("c0",)),
+        write_position_deletes(partitioned, [(first, 0), (first, 3)], ("c0",), (first, first)),
+    ]
+    snap = snapshot_with_deletes(partitioned, [(d, None) for d in deletes])
+    got = {d.file_path: d.position_deletes for d in _plan(partitioned, snap)}
+    marked = got.pop(first)
+    assert (marked.cardinality, marked.paths) == (2, [d.file_path for d in deletes])
+    assert second in got and set(got.values()) == {None}
+
+
+def test_a_delete_file_that_contradicts_its_manifest_or_data_file_is_refused(partitioned):
+    first, second = _c0_paths(partitioned)
+    for delete, reason in [
+        (write_position_deletes(partitioned, [(second, 1)], ("c0",), (first, first)), "names no row of it"),
+        (write_position_deletes(partitioned, [(first, 10**6)], ("c0",)), "row 1000000 of it is deleted"),
+        (write_position_deletes(partitioned, [(first, -1)], ("c0",)), "deletes row -1"),
+        (write_position_deletes(partitioned, [(first, None)], ("c0",)), "null file_path or pos"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            _plan(partitioned, snapshot_with_deletes(partitioned, [(delete, None)]))
+
+
+def test_a_position_delete_file_that_is_not_parquet_is_refused(partitioned):
+    delete = delete_file("d.avro", ("c0",), file_format=FileFormat.AVRO)
+    with pytest.raises(NotImplementedError, match="only Parquet ones are read"):
+        _plan(partitioned, snapshot_with_deletes(partitioned, [(delete, None)]))
 
 
 def test_deletion_vector_for_a_file_no_longer_live_is_ignored(partitioned):

@@ -113,7 +113,7 @@ class Lake:
 
     def edit(self, change):
         """Change the table's metadata file in place."""
-        path = self.table().metadata_location.removeprefix("file://")
+        path = self.table().metadata_location.removeprefix("file:")
         with open(path) as handle:
             metadata = json.load(handle)
         change(metadata)

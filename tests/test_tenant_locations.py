@@ -61,6 +61,8 @@ def no_storage(monkeypatch):
         "/etc/passwd",
         "relative/data.parquet",
         "file:///etc/passwd",
+        "file:/etc/passwd",
+        "file:/gs://customer-lake/x.parquet",
         "file://localhost/etc/passwd",
         "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
         "https://storage.googleapis.com/opteryx_data/ws/t/data/0.parquet",
@@ -146,7 +148,9 @@ def test_an_operator_catalog_keeps_every_location():
 # ── reads and writes through the FileIO ───────────────────────────────────────
 
 
-@pytest.mark.parametrize("location", ["/etc/passwd", "gs://opteryx_data/ws/t/metadata/snap.avro"])
+@pytest.mark.parametrize(
+    "location", ["/etc/passwd", "file:/etc/passwd", "gs://opteryx_data/ws/t/metadata/snap.avro"]
+)
 def test_a_tenant_read_is_refused_before_storage_is_touched(reserved, no_storage, location):
     with pytest.raises(PermissionError):
         IcebergFileIO({}, TenantLocations()).new_input(location).open()
@@ -154,7 +158,7 @@ def test_a_tenant_read_is_refused_before_storage_is_touched(reserved, no_storage
 
 
 @pytest.mark.parametrize(
-    "location", ["file:///tmp/x.avro", "gs://opteryx_data/ws/t/data/0.parquet"]
+    "location", ["file:///tmp/x.avro", "file:/tmp/x.avro", "gs://opteryx_data/ws/t/data/0.parquet"]
 )
 def test_a_tenant_write_is_refused_before_storage_is_touched(reserved, no_storage, location):
     with pytest.raises(PermissionError):
@@ -200,7 +204,11 @@ def _dataset(io, file_path):
 
 @pytest.mark.parametrize(
     "file_path",
-    ["gs://opteryx_data/other_workspace/sales/orders/data/0.parquet", "file:///etc/passwd"],
+    [
+        "gs://opteryx_data/other_workspace/sales/orders/data/0.parquet",
+        "file:///etc/passwd",
+        "file:/etc/passwd",
+    ],
 )
 def test_a_tenant_manifest_cannot_hand_the_engine_a_file_that_is_not_the_tenants(
     reserved, file_path

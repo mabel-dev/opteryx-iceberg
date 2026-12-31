@@ -21,6 +21,12 @@ def test_localhost_authority_is_still_local():
     assert _reader_path("file://localhost/warehouse/t/x.parquet") == "/warehouse/t/x.parquet"
 
 
+def test_hadoops_single_slash_is_local_and_not_percent_encoded():
+    assert _reader_path("file:/warehouse/t/x.parquet") == "/warehouse/t/x.parquet"
+    # Spark's directory for the partition value "a/b"
+    assert _reader_path("file:/ware house/t/p=a%2Fb/x.parquet") == "/ware house/t/p=a%2Fb/x.parquet"
+
+
 def test_percent_encoding_is_decoded():
     # pyiceberg writes a warehouse path containing a space as %20; the reader
     # opens a real path, so it has to arrive as a space.

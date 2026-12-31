@@ -21,7 +21,9 @@ is deleted from storage, so earlier snapshots still read.
 DELETE, UPDATE and MERGE are one snapshot too (`merge_files`): the rows to remove as
 deletion vectors, one per data file, and the rows to write as new data files. A data
 file with no row left is removed whole. No data file is rewritten. Deletion vectors
-need format-version 3, so a version 2 table is upgraded by the same commit.
+need format-version 3, so a version 2 table is upgraded by the same commit. A vector
+replaces everything that deleted rows of its data file before, version 2's position
+delete files too, so it holds their rows as well.
 
 A CREATE TABLE ... AS SELECT is a staged create: the catalog says where the
 table will be, the files are written there, and the one commit that creates the
@@ -570,9 +572,12 @@ class _Entry:
     file_sequence_number: int | None = None
 
 
-def _live_entries(table, manifests: list[dict], io) -> list[list[_Entry]]:
+def _live_entries(
+    table, manifests: list[dict], io, position_deletes: bool = False
+) -> list[list[_Entry]]:
     """The live entries of each of `manifests`, as EXISTING ones, for a commit that
-    removes some or all of them."""
+    removes some or all of them. `position_deletes` is whether that commit can be made
+    to a table with version 2 position delete files."""
     name = table.name
     if any(manifest["partition_spec_id"] != table.metadata.default_spec_id for manifest in manifests):
         raise NotImplementedError(
@@ -582,13 +587,16 @@ def _live_entries(table, manifests: list[dict], io) -> list[list[_Entry]]:
     if not manifests:
         return []
     with ThreadPoolExecutor() as pool:
-        return list(pool.map(lambda manifest: _entries_of(table, manifest, io), manifests))
+        return list(
+            pool.map(lambda manifest: _entries_of(table, manifest, io, position_deletes), manifests)
+        )
 
 
-def _entries_of(table, manifest: dict, io) -> list[_Entry]:
+def _entries_of(table, manifest: dict, io, position_deletes: bool) -> list[_Entry]:
     from rugo.avro import read_avro
 
     from opteryx_iceberg.fileio import _ObjectReader
+    from opteryx_iceberg.manifests import _CONTENT_POSITION_DELETES
     from opteryx_iceberg.manifests import _reader_schema
 
     fields = _names(_data_file_schema(_ENTRY_SCHEMAS[table.metadata.format_version]))
@@ -616,10 +624,12 @@ def _entries_of(table, manifest: dict, io) -> list[_Entry]:
                 data_file = json.loads(text)
                 data_file = {key: data_file.get(key) for key in fields}
                 if manifest["content"] != _DATA:
-                    if data_file["file_format"].lower() != "puffin":
+                    allowed = position_deletes and data_file["content"] == _CONTENT_POSITION_DELETES
+                    equality = "" if data_file["content"] == _CONTENT_POSITION_DELETES else "equality "
+                    if not (allowed or _is_vector(data_file)):
                         raise NotImplementedError(
                             f"opteryx-iceberg cannot replace or change the rows of {table.name}: it "
-                            "has merge-on-read delete files that are not deletion vectors."
+                            f"has merge-on-read {equality}delete files that are not deletion vectors."
                         )
                 elif next_row_id is not None and data_file["first_row_id"] is None:
                     # inherited, and to be written down once the entry is not ADDED
@@ -627,6 +637,24 @@ def _entries_of(table, manifest: dict, io) -> list[_Entry]:
                     next_row_id += data_file["record_count"]
                 live.append(_Entry(_EXISTING, data_file, snapshot_id, sequence, file_sequence))
     return live
+
+
+def _is_vector(data_file: dict) -> bool:
+    return data_file["file_format"].lower() == "puffin"
+
+
+def _deletes_from(data_file: dict) -> str | None:
+    """The one data file the delete file `data_file` has rows of; None when it is a
+    position delete file that may have rows of several."""
+    from opteryx_iceberg.manifests import _PATH_FIELD_ID
+
+    if data_file["referenced_data_file"]:
+        return data_file["referenced_data_file"]
+    lower, upper = (
+        next((b["value"] for b in data_file[bounds] or () if b["key"] == _PATH_FIELD_ID), None)
+        for bounds in ("lower_bounds", "upper_bounds")
+    )
+    return base64.b64decode(lower).decode() if lower and lower == upper else None
 
 
 def _assign_row_ids(manifests: list[dict], next_row_id: int) -> int:
@@ -653,8 +681,10 @@ def _summary(parent, manifests: list[tuple[int, list[_Entry]]], replaces: bool, 
             if held == content and entry.status == status
         ]
         # a vector is counted by its own size, not that of the file it is in
-        size = "file_size_in_bytes" if content == _DATA else "content_size_in_bytes"
-        return len(files), sum(f["record_count"] for f in files), sum(f[size] for f in files)
+        sizes = [
+            f["content_size_in_bytes" if _is_vector(f) else "file_size_in_bytes"] for f in files
+        ]
+        return len(files), sum(f["record_count"] for f in files), sum(sizes)
 
     added, gone = tally(_DATA, _ADDED), tally(_DATA, _DELETED)
     vectors, gone_vectors = tally(_DELETES, _ADDED), tally(_DELETES, _DELETED)
@@ -667,7 +697,17 @@ def _summary(parent, manifests: list[tuple[int, list[_Entry]]], replaces: bool, 
         counters |= {"added-delete-files": vectors[0], "added-dvs": vectors[0]}
         counters["added-position-deletes"] = vectors[1]
     if gone_vectors[0]:
-        counters |= {"removed-delete-files": gone_vectors[0], "removed-dvs": gone_vectors[0]}
+        counters["removed-delete-files"] = gone_vectors[0]
+        dvs = sum(
+            entry.status == _DELETED and _is_vector(entry.data_file)
+            for content, entries in manifests
+            if content == _DELETES
+            for entry in entries
+        )
+        if dvs:
+            counters["removed-dvs"] = dvs
+        if gone_vectors[0] > dvs:
+            counters["removed-position-delete-files"] = gone_vectors[0] - dvs
         counters["removed-position-deletes"] = gone_vectors[1]
     if "added-data-files" in counters or vectors[0]:
         counters["added-files-size"] = added[2] + vectors[2]
@@ -1101,8 +1141,12 @@ def merge_files(
 ):
     """Commit, as one snapshot, the engine's written files and the removal of the rows
     at `positions`, {data file: row positions}; returns the table after the commit.
-    Data files are named as the engine reads them. `read_vectors` reads the deletion vectors of the
+    Data files are named as the engine reads them. `read_vectors` reads the deleted rows of the
     manifest rows it is given (`IcebergDataset.delete_vectors_for`).
+
+    A position delete file of the parent that only has rows of the changed data files'
+    is removed; one that may have rows of others is kept, and readers use the vector of
+    a data file that has one instead.
 
     The engine read the table before this one was loaded, so what it read may no longer
     be there. It only names rows that were live, in files that were there: a file that
@@ -1110,7 +1154,9 @@ def merge_files(
     leave the row that one wrote beside the row this one did. Both are a lost race."""
     from opteryx_catalog.exceptions import SnapshotRaceError
 
+    from opteryx_iceberg.dataset import _deleted_rows
     from opteryx_iceberg.dataset import _reader_path
+    from opteryx_iceberg.manifests import plan_data_files
 
     refuse_unwritable(table)
     rows = _manifest_rows(table, manifest, statement)
@@ -1121,14 +1167,17 @@ def merge_files(
     table, upgrade = _with_vectors(table)
     parent = table.metadata.current_snapshot()
     listed = _parent_manifest_files(table, parent, io)
-    held = list(zip(listed, _live_entries(table, listed, io), strict=True))
+    entries_held = _live_entries(table, listed, io, position_deletes=True)
+    held = list(zip(listed, entries_held, strict=True))
 
-    files, vectors = {}, {}
+    files, vectors, has_delete_files = {}, {}, False
     for listing, entries in held:
         for entry in entries:
             data_file = entry.data_file
             if listing["content"] == _DATA:
                 files[data_file["file_path"]] = data_file
+            elif not _is_vector(data_file):
+                has_delete_files = True
             elif vectors.setdefault(data_file["referenced_data_file"], data_file) is not data_file:
                 raise ValueError(
                     f"Iceberg table {table.name} has two deletion vectors for "
@@ -1149,10 +1198,13 @@ def merge_files(
                 "Parquet file, and deleted rows are only read from those."
             )
 
-    before = read_vectors(
-        [
-            {
-                "file_path": location,
+    if has_delete_files:
+        # which of them apply to a data file is the planner's to say
+        planned = {f.file_path: _deleted_rows(f) for f in plan_data_files(io, parent, table.name, {})}
+        deleted_before = {location: planned[location] for location in positions if planned[location]}
+    else:
+        deleted_before = {
+            location: {
                 "delete_file_path": vectors[location]["file_path"],
                 "delete_content_offset": vectors[location]["content_offset"],
                 "delete_content_size": vectors[location]["content_size_in_bytes"],
@@ -1160,7 +1212,9 @@ def merge_files(
             }
             for location in positions
             if location in vectors
-        ]
+        }
+    before = read_vectors(
+        [{"file_path": location, **where} for location, where in deleted_before.items()]
     )
     emptied, deleted = set(), {}
     for location, found in positions.items():
@@ -1192,12 +1246,17 @@ def merge_files(
     if new_vectors:
         new.append((_DELETES, new_vectors))
     for listing, entries in held:
-        # A manifest that names a removed file, or a vector this commit replaces or no
+        # A manifest that names a removed file, or deletes this commit replaces or no
         # longer needs, is written again without it; any other is carried as it is.
         content = listing["content"]
-        named, dropped = ("file_path", emptied) if content == _DATA else ("referenced_data_file", positions)
         after = [
-            replace(entry, status=_DELETED) if entry.data_file[named] in dropped else entry
+            replace(entry, status=_DELETED)
+            if (
+                entry.data_file["file_path"] in emptied
+                if content == _DATA
+                else _deletes_from(entry.data_file) in positions
+            )
+            else entry
             for entry in entries
         ]
         if after == entries:

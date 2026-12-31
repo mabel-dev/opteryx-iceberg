@@ -119,9 +119,11 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 
 ## What's not (yet)
 
-- **Delete files other than v3 deletion vectors.** An Iceberg writer can delete rows by rewriting the data file (copy-on-write) or by recording the deleted rows beside it (merge-on-read), which the reader must subtract. Format version 3 records them as *deletion vectors*, and those are applied, to Parquet data files. Version 2's position delete files and equality delete files are not: a table where one applies is **refused** with a `NotImplementedError` naming the cause, rather than read, because reading it without applying them would return deleted rows as live data. So is a deletion vector on an Avro or ORC data file, or one that contradicts another.
+- **Equality delete files.** An Iceberg writer can delete rows by rewriting the data file (copy-on-write) or by recording the deleted rows beside it (merge-on-read), which the reader must subtract. Rows recorded by position are applied, to Parquet data files: version 2's *position delete files* (Parquet ones) and version 3's *deletion vectors*. Equality delete files, which say "every row where `id` is 7", are not: a table with one is **refused** with a `NotImplementedError` naming the cause, rather than read, because reading it without applying them would return deleted rows as live data. So are position deletes on an Avro or ORC data file, and delete files that contradict each other or their manifest.
 
-  Copy-on-write tables are unaffected, and that is everything `pyiceberg` itself writes. **Spark, Flink and Trino do write merge-on-read deletes**: on a version 3 table as deletion vectors, on a version 2 table as the delete files refused here.
+  **Flink upserts write equality deletes**, on version 2 and version 3 tables. Spark, Trino and Athena record deletes by position, and `pyiceberg` only writes copy-on-write.
+
+  `DELETE`, `UPDATE` and `MERGE` work on a table with position delete files: each data file they change gets a deletion vector that also holds the rows its delete files had deleted, which upgrades a version 2 table to version 3.
 - Any write path — that's Tier 2, [below](#writing).
 - Iceberg views (Iceberg's view spec has no equivalent here yet).
 - Opteryx's own sketch-based pruning stats (`min_k_hashes`/histograms) — standard Iceberg manifests don't carry them; queries fall back to standard bounds-based pruning.
@@ -169,7 +171,7 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - No replace or truncate deletes a data file, so earlier snapshots still read. Nothing here expires snapshots yet, so replaced files accumulate.
 - `DROP TABLE` does not request a purge: the table leaves the catalog and its files stay in storage, unless the catalog removes them by its own policy. `DROP SCHEMA` is refused while the namespace holds anything.
 - When a commit's outcome is unknown (a 5xx other than 501, a 408, a timeout, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
-- Refused by name: RENAME, ALTER, materialized views, replacing or changing the rows of a table that has an earlier partition spec or delete files other than deletion vectors, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+- Refused by name: RENAME, ALTER, materialized views, replacing or changing the rows of a table that has an earlier partition spec or equality delete files, replacing or truncating one that has position delete files, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
 
 ## Local development
 
@@ -182,6 +184,10 @@ python -m pytest tests/ -v
 ```
 
 Tests run against pyiceberg's own local `SqlCatalog` (SQLite metadata + local-disk `FileIO`), and against a REST catalog served from one on 127.0.0.1 (`tests/_rest_service.py`) — no Docker required. `tests/test_rest.py` compares the REST client's requests with the ones pyiceberg's sends, and checks that a REST read and write never import pyiceberg.
+
+### Spark (by hand, before a release)
+
+`scripts/spark_row_changes/run.sh <work directory>` checks that Spark agrees with what `DELETE`, `UPDATE` and `MERGE` leave behind: Spark writes tables with version 2 position deletes, Opteryx changes them, Spark reads them back and deletes more, and Opteryx reads that. It needs Docker and downloads about 850 MB the first time.
 
 ### Lakekeeper (REST catalog over S3, in CI)
 

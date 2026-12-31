@@ -10,8 +10,8 @@ import sys
 sys.path.insert(0, os.path.join(sys.path[0], ".."))
 
 import pytest
-from _synthetic_deletes import delete_file
 from _synthetic_deletes import snapshot_with_deletes
+from _synthetic_deletes import write_position_deletes
 from test_manifest_planning import BY_CAT
 from test_manifest_planning import SCHEMA
 from test_manifest_planning import _batch
@@ -111,10 +111,27 @@ def test_bounds_are_decoded_again_for_another_column_type(table, cache):
 
 def test_the_first_delete_applies_to_data_files_already_cached(table, cache):
     """Partitions are read only once a delete manifest is open."""
-    _plan(table)
-    snapshot = snapshot_with_deletes(table, [(delete_file("d.parquet", ("c0",)), None)])
-    with pytest.raises(NotImplementedError, match="merge-on-read"):
-        _plan(table, snapshot)
+    path = next(d.file_path for d in _plan(table) if "cat=c0" in d.file_path)
+    delete = write_position_deletes(table, [(path, 1)], ("c0",))
+    got = _plan(table, snapshot_with_deletes(table, [(delete, None)]))
+    assert [d.file_path for d in got if d.position_deletes] == [path]
+
+
+def test_a_position_delete_file_is_read_once_and_only_by_a_table_that_may_open_it(table, cache, reads):
+    path = next(d.file_path for d in _plan(table) if "cat=c0" in d.file_path)
+    delete = write_position_deletes(table, [(path, 1)], ("c0",))
+    snapshot = snapshot_with_deletes(table, [(delete, None)])
+    _plan(table, snapshot)
+    _plan(table, snapshot)
+    assert reads.count(delete.file_path) == 1
+
+    class NotTheDeletes(AnyLocation):
+        def check(self, location):
+            if location == delete.file_path:
+                raise PermissionError("not this one")
+
+    with pytest.raises(PermissionError, match="not this one"):
+        _plan(table, snapshot, policy=NotTheDeletes())
 
 
 def test_the_least_recently_used_manifest_goes_first_and_the_budget_holds():

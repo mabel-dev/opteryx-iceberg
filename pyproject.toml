@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opteryx-iceberg"
-version = "0.2.9"
+version = "0.2.11"
 description = "Apache Iceberg Metastore/FileIO backend for Opteryx: reads, CREATE TABLE and INSERT"
 readme = { file = "README.md", content-type = "text/markdown" }
 authors = [
@@ -27,7 +27,7 @@ urls = { "Homepage" = "https://github.com/mabel-dev/opteryx-iceberg" }
 requires-python = ">=3.11"
 dependencies = [
     "opteryx-catalog>=0.4.226",
-    "opteryx-core>=26.12.4107",
+    "opteryx-core>=26.12.4109",
     "requests==2.*",
 ]
 

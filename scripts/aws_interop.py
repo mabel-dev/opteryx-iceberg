@@ -38,12 +38,12 @@ WRITER, READER = f"{NAME}-write", f"{NAME}-read"
 # what each table should do: "read" as its writer reads it, or "refused"
 EXPECTED = {
     "glue.plain": "read",
-    "glue.deleted": "refused",
-    "glue.updated": "refused",
+    "glue.deleted": "read",
+    "glue.updated": "read",
     "glue.compacted": "read",
     "glue.vectors": "read",
     "s3tables.plain": "read",
-    "s3tables.deleted": "refused",
+    "s3tables.deleted": "read",
     "s3tables.vectors": "read",
 }
 QUERIES = [
@@ -449,6 +449,26 @@ def edit_avro(data, edit):
     return bytes(out)
 
 
+def edit_position_deletes(data, edit):
+    """The Parquet position delete file `data`, with `edit` applied to each path in it."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(io.BytesIO(data))
+    paths = [edit(path.encode()).decode() for path in table["file_path"].to_pylist()]
+    column = table.schema.get_field_index("file_path")
+    field = table.schema.field(column)
+    out = io.BytesIO()
+    pq.write_table(table.set_column(column, field, pa.array(paths, field.type)), out, compression="zstd")
+    return out.getvalue()
+
+
+def is_position_deletes(data):
+    import pyarrow.parquet as pq
+
+    return data[:4] == b"PAR1" and pq.read_schema(io.BytesIO(data)).names[:2] == ["file_path", "pos"]
+
+
 def save():
     """The Glue tables' files and rows, for the offline tests. The account number in every path
     becomes zeros, and each manifest's recorded length follows its new size. S3 Tables does not
@@ -484,6 +504,8 @@ def save():
             files[key] = edit_avro(files[key], lambda records: lengthen(hide(records)))
             if not is_list(key):
                 lengths[f"s3://{hidden}/{key}".encode()] = len(files[key])
+        elif is_position_deletes(files[key]):
+            files[key] = edit_position_deletes(files[key], hide)
         else:
             files[key] = hide(files[key])
         if key.endswith(".metadata.json"):  # numbered, so the last is the current one

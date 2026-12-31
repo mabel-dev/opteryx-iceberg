@@ -37,9 +37,16 @@ WORKSPACE = "third_party"
 
 READ = [
     "glue.compacted",
+    "glue.deleted",  # position delete files, as "updated" and most "v2" ones below
     "glue.plain",
+    "glue.updated",
     "glue.vectors",
+    "spark.v2_bucket_file",
     "spark.v2_cow",  # no delete files
+    "spark.v2_evolved",
+    "spark.v2_flat",
+    "spark.v2_merge",
+    "spark.v2_part",
     "spark.v2_rewritten",  # compacted since its deletes
     "spark.v3_bucket_file",
     "spark.v3_evolved",  # deletes under two partition specs
@@ -47,21 +54,14 @@ READ = [
     "spark.v3_merge",
     "spark.v3_part",
     "spark.v3_rewritten",
+    # version 3 now, with a version 2 delete file still on one data file
+    "spark.v3_upgraded",
 ]
 REFUSED = {
-    "glue.deleted": "merge-on-read delete files",
-    "glue.updated": "merge-on-read delete files",
     "flink.v2_upsert_flat": "equality delete files",
     "flink.v2_upsert_part": "equality delete files",
     "flink.v3_upsert_flat": "equality delete files",
     "flink.v3_upsert_part": "equality delete files",
-    "spark.v2_bucket_file": "merge-on-read delete files",
-    "spark.v2_evolved": "merge-on-read delete files",
-    "spark.v2_flat": "merge-on-read delete files",
-    "spark.v2_merge": "merge-on-read delete files",
-    "spark.v2_part": "merge-on-read delete files",
-    # version 3 now, with a version 2 delete file still on one data file
-    "spark.v3_upgraded": "merge-on-read delete files",
 }
 
 

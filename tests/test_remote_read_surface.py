@@ -13,8 +13,8 @@ auditing against a real catalog, not by reading code:
      error, no warning, just wrong counts. pyiceberg has NO merge-on-read write
      path ("Merge on read is not yet supported, falling back to copy-on-write"),
      so no local fixture can produce the condition and no local test would ever
-     have caught it. The engines that write remote catalogs all can. `scan` now
-     refuses such a table; see `opteryx_iceberg.manifests`.
+     have caught it. The engines that write remote catalogs all can. Position
+     deletes are now subtracted; see `opteryx_iceberg.manifests`.
 
   2. TIME TRAVEL REPORTED TODAY'S COLUMNS. `schema()` ignored the schema_id it
      was handed and always returned the table's current schema, so reading a
@@ -33,8 +33,8 @@ import opteryx
 import pyarrow as pa
 import pytest
 from _synthetic_deletes import commit
-from _synthetic_deletes import delete_file
 from _synthetic_deletes import snapshot_with_deletes
+from _synthetic_deletes import write_position_deletes
 from opteryx.connectors import register_workspace
 from opteryx.connectors.opteryx_connector import OpteryxConnector
 from pyiceberg.catalog.sql import SqlCatalog
@@ -80,15 +80,15 @@ def scalar(session, sql):
     return value
 
 
-class TestMergeOnReadIsRefused:
-    """The guard, driven by a SYNTHETIC delete file.
+class TestMergeOnReadIsApplied:
+    """Position deletes, driven by a SYNTHETIC delete file.
 
     pyiceberg cannot write one (see the module docstring), so a delete manifest
     is written with pyiceberg's own manifest writer and committed as the
     table's current snapshot (tests/_synthetic_deletes.py) - the shape a
     Spark-written merge-on-read table has. Which deletes apply is covered
     against pyiceberg's planner in tests/test_manifest_planning.py; this is the
-    refusal reaching a query.
+    deletes reaching a query, over file:// locations the reader spells differently.
     """
 
     @pytest.fixture
@@ -102,25 +102,27 @@ class TestMergeOnReadIsRefused:
         return _register("mor", uri, warehouse_uri), "mor.ns.t", iceberg_table
 
     def test_a_copy_on_write_table_still_reads(self, table):
-        """The guard must not fire on the ordinary case - every table
-        pyiceberg writes has no delete files."""
+        """The ordinary case - every table pyiceberg writes has no delete files."""
         session, name, _ = table
         assert scalar(session, f"SELECT COUNT(*) FROM {name}") == 6
 
-    def test_delete_files_refuse_the_scan(self, table):
+    def test_delete_files_are_applied(self, table):
         session, name, iceberg_table = table
-        commit(
-            iceberg_table,
-            snapshot_with_deletes(iceberg_table, [(delete_file("delete-0001.parquet", ()), None)]),
-        )
+        (path,) = [task.file.file_path for task in iceberg_table.scan().plan_files()]
+        before = iceberg_table.current_snapshot().snapshot_id
+        for deleted in ([(path, 5), (path, 0)], [(path, 0), (path, 2)]):
+            entry = write_position_deletes(iceberg_table, deleted)
+            commit(iceberg_table, snapshot_with_deletes(iceberg_table, [(entry, None)]))
 
-        with pytest.raises(Exception) as caught:
-            rows(session, f"SELECT COUNT(*) FROM {name}")
-        message = str(caught.value)
-        assert "merge-on-read" in message
-        # The failure must name the cause, not just fail: an operator seeing
-        # this needs to know the table is unsupported, not that opteryx broke.
-        assert "deleted rows as live data" in message
+        assert sorted(row["i"] for row in rows(session, f"SELECT i FROM {name}")) == [2, 4, 5]
+        assert scalar(session, f"SELECT COUNT(*) FROM {name}") == 3
+        assert scalar(session, f"SELECT MAX(i) FROM {name}") == 5
+        assert scalar(session, f"SELECT COUNT(*) FROM {name} VERSION AS OF {before}") == 6
+
+        rest = write_position_deletes(iceberg_table, [(path, i) for i in range(6)])
+        commit(iceberg_table, snapshot_with_deletes(iceberg_table, [(rest, None)]))
+        assert scalar(session, f"SELECT COUNT(*) FROM {name}") == 0
+        assert rows(session, f"SELECT i FROM {name}") == []
 
 
 @pytest.fixture(scope="module")

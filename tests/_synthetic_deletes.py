@@ -12,6 +12,8 @@ import time
 import uuid
 import zlib
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pyroaring
 from pyiceberg.avro.file import AvroOutputFile
 from pyiceberg.manifest import DataFile
@@ -124,13 +126,14 @@ def delete_file(
     record_count=1,
     path_bounds=None,
     version=2,
+    file_format=FileFormat.PARQUET,
 ):
     """A delete file entry. `partition` is the tuple of partition values;
     `path_bounds` (lower, upper) are the file_path column's bounds."""
     args = {
         "content": content,
         "file_path": path,
-        "file_format": FileFormat.PARQUET,
+        "file_format": file_format,
         "partition": Record(*partition),
         "record_count": record_count,
         "file_size_in_bytes": 100,
@@ -141,6 +144,23 @@ def delete_file(
     if content == DataFileContent.EQUALITY_DELETES:
         args["equality_ids"] = [1]
     return DataFile.from_args(_table_format_version=version, **args)
+
+
+def write_position_deletes(table, rows, partition=(), path_bounds=None, version=2):
+    """A v2 position delete file under the table, `rows` its (data file path, position)
+    pairs as given; returns its delete file entry."""
+    path = f"{table.metadata.location}/data/{uuid.uuid4()}-deletes.parquet"
+    paths, positions = zip(*rows, strict=True)
+    data = pa.table(
+        {
+            "file_path": pa.array(paths, pa.string()),
+            "pos": pa.array(positions, pa.int64()),
+        }
+    )
+    pq.write_table(data, path.removeprefix("file:"))
+    return delete_file(
+        path, partition, record_count=len(rows), path_bounds=path_bounds, version=version
+    )
 
 
 def snapshot_with_deletes(table, deletes, manifest_sequence_number=None, version=2):
