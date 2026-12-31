@@ -59,6 +59,7 @@ from typing import Any
 from draken.draken_native import DrakenType
 
 from opteryx_iceberg.access import is_final
+from opteryx_iceberg.embeddings import embedding_of
 from opteryx_iceberg.errors import CommitConflict
 from opteryx_iceberg.errors import NoSuchTable
 from opteryx_iceberg.errors import TableAlreadyExists
@@ -205,6 +206,8 @@ def data_file_json(row: dict, physical_by_field_id: dict) -> dict:
                 f"Iceberg INSERT: file {row['file_path']!r} has statistics for field id "
                 f"{field_id}, which is not a column of the table."
             )
+        if physical == DrakenType.VECTOR_FP16:
+            continue  # Iceberg counts a list's elements, which the engine does not
         values.append((field_id, record_count))
         if null_count is not None:
             nulls.append((field_id, null_count))
@@ -437,7 +440,13 @@ def refuse_unwritable(table) -> None:
             f"opteryx-iceberg writes Parquet data files at the default location only; {name} "
             f"sets {present or ['write.format.default=' + file_format]}."
         )
-    nested = [f.name for f in metadata.schema().fields if isinstance(f.field_type, NESTED_TYPES)]
+    embedding = embedding_of(metadata)
+    nested = [
+        f.name
+        for f in metadata.schema().fields
+        if isinstance(f.field_type, NESTED_TYPES)
+        and (embedding is None or f.field_id != embedding.field_id)
+    ]
     if nested:
         raise NotImplementedError(f"opteryx-iceberg does not write nested columns ({name}: {nested}).")
 
@@ -467,16 +476,25 @@ def open_data_file_writer(
     if table.metadata.format_version >= 3:
         field_id_by_name = _ROW_LINEAGE_FIELD_IDS | field_id_by_name
     options = dict(WRITE_PARQUET_OPTIONS if write_options is None else write_options)
+    # Other engines read these files, and few of them read ALP, which OPTIMIZE's options
+    # turn on for floats.
+    options["alp"] = False
+    embedding = embedding_of(table.metadata)
 
     def open_with(names: set[str]):
         field_ids = {name: i for name, i in field_id_by_name.items() if name in names}
+        ids_in_file: dict = field_ids
+        written = options
+        if embedding is not None and embedding.name in names:
+            ids_in_file = field_ids | {embedding.name: (embedding.field_id, embedding.element_id)}
+            written = options | {"vectors_as_lists": True}
         return open_data_file_writer_at(
             IcebergFileIO(io.properties, io.policy),
             _location(table),
             field_ids,
             sorted_by=sorted_by,
             sorted_descending=sorted_descending,
-            write_options={**options, PARQUET_FIELD_IDS_OPTION: field_ids},
+            write_options={**written, PARQUET_FIELD_IDS_OPTION: ids_in_file},
             statistics=statistics,
         )
 
@@ -492,7 +510,7 @@ class _TypeCheckedWriter:
     The file is opened, by `open_with(column names)`, when the first rows come: the
     Parquet writer takes the field ids of the file's columns and no others, and only the
     rows say which those are. A compaction's carry row ids, and lack a column added to
-    the table since its files were written."""
+    the table while it ran."""
 
     def __init__(self, open_with, table):
         self._writer = None
@@ -512,6 +530,12 @@ class _TypeCheckedWriter:
             self._writer.abort()
 
     def _open(self, names: set[str]) -> None:
+        unknown = names - self._types.keys() - _ROW_LINEAGE_FIELD_IDS.keys()
+        if unknown:
+            raise ValueError(
+                f"Iceberg table {self._name}: the rows to write have {sorted(unknown)}, which the "
+                "table does not. If its columns were changed meanwhile, run the statement again."
+            )
         missing = self._required - names
         if missing:
             raise ValueError(
@@ -540,9 +564,13 @@ def _same_type(column, wanted) -> bool:
 
     if column.type != wanted.physical:
         return False
-    if wanted.physical not in (DrakenType.DECIMAL, DrakenType.TIMESTAMP64):
+    if wanted.physical not in (
+        DrakenType.DECIMAL,
+        DrakenType.TIMESTAMP64,
+        DrakenType.VECTOR_FP16,
+    ):
         return True
-    # The physical type does not say a decimal's scale or a timestamp's unit.
+    # The physical type does not say a decimal's scale, a timestamp's unit or a vector's length.
     return parse_column_type(column.type_name).logical == wanted.logical
 
 
@@ -555,8 +583,13 @@ def _column_types(table) -> dict:
 
     from opteryx_iceberg.dataset import _display_type
 
+    embedding = embedding_of(table.metadata)
     return {
-        field.name: parse_column_type(_display_type(field.field_type))
+        field.name: parse_column_type(
+            embedding.type_name
+            if embedding is not None and field.field_id == embedding.field_id
+            else _display_type(field.field_type)
+        )
         for field in table.metadata.schema().fields
     }
 
@@ -1372,7 +1405,6 @@ def _compact_once(table, io, manifest: bytes, retired: set[str], baseline: int |
             f"Iceberg table {table.name} moved on during this OPTIMIZE: snapshot {baseline}, which "
             "it read, is no longer there."
         )
-    refuse_changed_columns(table, read)
 
     def planned(snapshot):
         return {_reader_path(f.file_path): f for f in plan_data_files(io, snapshot, table.name, {})}
@@ -1442,19 +1474,22 @@ def _compact_once(table, io, manifest: bytes, retired: set[str], baseline: int |
     return _commit_staged(table, staged, parent, new, carried, summary, rows, "OPTIMIZE")
 
 
-def refuse_changed_columns(table, read) -> None:
-    """Refuse a compaction of rows read under a schema whose columns are not all still
-    the table's. The files written say which columns they hold by the ids those NAMES have
-    now, so a dropped column's values would come back as another's. A column added since
-    is no obstacle: the files lack it, as the ones they replace do."""
+def refuse_changed_columns(table, schema_id: int, statement: str) -> None:
+    """Refuse a statement that moves rows it read under the schema `schema_id` when one of
+    those columns is no longer the table's. A written column is given the id its NAME has
+    now, so the values of one dropped since would come back as another's. A column added
+    since is no obstacle: the files lack it, as the ones they replace do."""
+    from opteryx_catalog.exceptions import SnapshotRaceError
+
     metadata = table.metadata
-    schema = metadata.schemas.get(read.schema_id, metadata.schema())
     current = {f.field_id: (f.name, f.field_type) for f in metadata.schema().fields}
-    changed = [f.name for f in schema.fields if current.get(f.field_id) != (f.name, f.field_type)]
-    if changed:
-        raise NotImplementedError(
-            f"opteryx-iceberg cannot OPTIMIZE {table.name} yet: columns {changed} were dropped, "
-            "renamed or changed since its last commit. It can be compacted after the next write."
+    read = metadata.schemas.get(schema_id)
+    if read is None or any(
+        current.get(f.field_id) != (f.name, f.field_type) for f in read.fields
+    ):
+        raise SnapshotRaceError(
+            f"Iceberg table {table.name} moved on during this {statement}: columns it read were "
+            "dropped, renamed or changed."
         )
 
 

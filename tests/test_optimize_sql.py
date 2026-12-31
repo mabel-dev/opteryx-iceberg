@@ -547,11 +547,10 @@ def _add_column(metadata):
 
 def test_a_column_renamed_since_the_last_commit(small_files):
     lake = small_files
+    before = rows(lake)
     lake.edit(_rename_column)
-    snapshot, files = head(lake), data_files(lake)
-    with pytest.raises(NotImplementedError, match="cannot OPTIMIZE"):
-        lake.run(OPTIMIZE)
-    assert (head(lake), data_files(lake)) == (snapshot, files)
+    lake.run(OPTIMIZE)
+    assert sorted(lake.run("SELECT id, label FROM {ws}.ns.t")) == before
 
 
 def test_a_column_added_since_the_last_commit(small_files):

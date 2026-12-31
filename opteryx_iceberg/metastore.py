@@ -36,9 +36,11 @@ from opteryx_iceberg.access import DROP_NAMESPACE
 from opteryx_iceberg.access import DROP_TABLE
 from opteryx_iceberg.access import READ
 from opteryx_iceberg.access import READ_WRITE
+from opteryx_iceberg.access import RENAME_TABLE
 from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.access import check_access
+from opteryx_iceberg.access import is_final
 from opteryx_iceberg.dataset import IcebergDataset
 from opteryx_iceberg.errors import NamespaceAlreadyExists
 from opteryx_iceberg.errors import NamespaceNotEmpty
@@ -562,15 +564,10 @@ class IcebergMetastore(Metastore):
         table can run at once, and the commit refuses the later one if they rewrote the
         same file (opteryx_iceberg.writes.compact_files). It refuses a table that commit
         would refuse, before the work is done."""
-        from opteryx_iceberg.writes import refuse_changed_columns
         from opteryx_iceberg.writes import refuse_unwritable
 
         self._access.require(UPDATE_TABLE)
-        table = self._load_table(identifier)
-        refuse_unwritable(table)
-        snapshot = table.metadata.current_snapshot()
-        if snapshot is not None:
-            refuse_changed_columns(table, snapshot)
+        refuse_unwritable(self._load_table(identifier))
         return identifier
 
     def renew_maintenance_lease(self, lease: str, ttl_seconds: int = 0) -> str:
@@ -595,9 +592,83 @@ class IcebergMetastore(Metastore):
         )
 
     def rename_dataset(self, identifier: str, new_identifier: str, author=None) -> None:
-        raise NotImplementedError(
-            "opteryx-iceberg does not support RENAME."
-        )
+        """ALTER TABLE ... RENAME: the catalog's name for the table changes, and nothing
+        else does. Its files stay where they are, under the location it was made with."""
+        from opteryx_catalog.exceptions import CollectionNotFound
+        from opteryx_catalog.exceptions import DatasetAlreadyExists
+
+        from opteryx_iceberg.writes import table_is_there
+
+        if identifier == new_identifier:
+            raise ValueError(f"rename source and target are the same: {identifier}")
+        self._access.require(RENAME_TABLE)
+        source = self._to_iceberg_identifier(identifier)
+        target = self._to_iceberg_identifier(new_identifier)
+        with self._access.refusals_explained():
+            try:
+                self._catalog.rename_table(source, target)
+            except TableAlreadyExists as exc:
+                if not table_is_there(self._catalog, target):
+                    raise
+                raise DatasetAlreadyExists(f"Dataset already exists: {new_identifier}") from exc
+            except (NoSuchTable, NoSuchNamespace) as exc:
+                if not self.dataset_exists(identifier):
+                    raise DatasetNotFound(identifier) from exc
+                namespace = new_identifier.rpartition(".")[0]
+                if not self.collection_exists(namespace):
+                    raise CollectionNotFound(f"Collection not found: {namespace}") from exc
+                raise  # both are there: the service refused, and said "not found"
+            except Exception as exc:
+                if is_final(exc) or not self._was_renamed(source, target):
+                    raise
+
+    def _was_renamed(self, source: tuple, target: tuple) -> bool:
+        """Whether a rename whose answer never came was done."""
+        try:
+            return self._catalog.table_exists(target) and not self._catalog.table_exists(source)
+        except Exception:  # noqa: BLE001 - the rename's own error is the one to report
+            return False
+
+    def update_dataset_sort_order(self, identifier: str, columns: list[str], author=None) -> None:
+        """ALTER TABLE ... CLUSTER BY: the order OPTIMIZE sorts the table's rows in
+        (opteryx_iceberg.alterations.sort_by). Files already written stay as they are."""
+        from opteryx_iceberg.alterations import sort_by
+
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            sort_by(self._load_table(identifier), columns)
+
+    def list_relationships(self, identifier: str) -> list[dict]:
+        """None: Iceberg has nowhere to declare one (SHOW CREATE TABLE asks)."""
+        return []
+
+    def declare_embedding_column(
+        self,
+        identifier: str,
+        source_column: str,
+        column_name: str,
+        column_type,
+        identity: str,
+        author=None,
+    ) -> None:
+        """CREATE EMBEDDING INDEX: a column the engine fills with vectors of `source_column`
+        made by the embedder `identity` names (opteryx_iceberg.embeddings)."""
+        from opteryx_iceberg.alterations import declare_embedding
+
+        dimensions = column_type.logical.dimension
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            declare_embedding(
+                self._load_table(identifier), source_column, column_name, dimensions, identity
+            )
+
+    def drop_embedding_column(self, identifier: str, column_name: str, author=None) -> None:
+        """DROP EMBEDDING INDEX: the column and what was declared of it, in one commit."""
+        from opteryx_iceberg.alterations import drop_embedding
+
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            drop_embedding(self._load_table(identifier), column_name)
 
     def create_collection(self, namespace: str, exists_ok: bool = False, author=None) -> None:
         from opteryx_catalog.exceptions import CollectionAlreadyExists

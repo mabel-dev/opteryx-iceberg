@@ -169,11 +169,35 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - A `DELETE`, `UPDATE` or `MERGE` fails as a lost race, changing nothing, when any commit since it read the table did more than add rows or rewrite files, or removed one of its data files. A `MERGE` also fails when rows were added, because Iceberg records an insert-only `MERGE` as an append and it may have inserted the same rows. Run it again.
 - `OPTIMIZE TABLE` is one `replace` snapshot: small data files become fewer, larger ones, without the rows that had been deleted, and the deletion vectors and position delete files that no remaining data file needs leave the table. The manifests it touches become one. The table keeps its format version. An Iceberg manifest does not record how large a file is in memory, which is what decides whether it is small, so each file's footer is read to work it out. Files of about 500 MB and more in memory are merged in the table's Iceberg sort order, as far as that order names plain columns (`id`, not `day(ts)`) and always ascending; smaller ones are only joined together until they reach that size.
 - On a version 3 table the rows keep their row ids and the sequence number of the commit that last changed them: the files written hold both, as the columns `_row_id` and `_last_updated_sequence_number`.
-- An `OPTIMIZE` fails as a lost race, changing nothing, when another commit removed one of the files it read or deleted rows from one. Rows added meanwhile, and changes to its other files, are no obstacle. It is refused when a column was dropped, renamed or changed since the table's last commit, until the next write.
+- An `OPTIMIZE` fails as a lost race, changing nothing, when another commit removed one of the files it read or deleted rows from one. Rows added meanwhile, and changes to its other files, are no obstacle. So does an `OPTIMIZE`, `DELETE`, `UPDATE` or `MERGE` when a column it read was dropped, renamed or changed while it ran.
 - No replace, truncate or `OPTIMIZE` deletes a data file, so earlier snapshots still read. Replaced files accumulate until their snapshots expire: see [Expiring snapshots](#expiring-snapshots).
 - `DROP TABLE` does not request a purge: the table leaves the catalog and its files stay in storage, unless the catalog removes them by its own policy. `DROP SCHEMA` is refused while the namespace holds anything.
 - When a commit's outcome is unknown (a 5xx other than 501, a 408, a timeout, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
-- Refused by name: RENAME, ALTER, replacing or changing the rows of a table that has an earlier partition spec or equality delete files, replacing or truncating one that has position delete files, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+- Refused by name: replacing or changing the rows of a table that has an earlier partition spec or equality delete files, replacing or truncating one that has position delete files, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+
+### Changing a table
+
+`ALTER TABLE` changes the catalog's metadata in one commit. No file is written, and no snapshot is made.
+
+- `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`. A column is known by its Iceberg field id, never by its name: a renamed column keeps its rows, and a column given a dropped one's name does not get the old one's values. Rows written before a column was added read as NULL in it.
+- `ADD COLUMN ... DEFAULT <value>` is refused: add the column, then `UPDATE` the table. The types are those of `CREATE TABLE`.
+- A type can only be widened, from INT32 to INT64 or from FLOAT32 to FLOAT64.
+- A column that the table's partitioning, sort order or identifier uses cannot be dropped, nor can the last one.
+- A query reads the table with its columns as they are now, whichever engine changed them. `VERSION AS OF` reads a snapshot with the columns it was written with.
+- `CLUSTER BY (a, b)` sets the table's Iceberg sort order, which `OPTIMIZE` sorts by. Files already written stay as they are.
+- If another commit gets in first, the change is worked out again on what that commit left.
+- `RENAME TO` changes the catalog's name for the table, in the same schema or another. **The files stay where they were**, so a catalog that gives each table a location made from its name may then refuse a new table under the old name (Polaris does). A materialized view, and a table with triggers, cannot be renamed. Views and queries that use the old name are not changed.
+
+### Embedding indexes
+
+`CREATE EMBEDDING INDEX name_vec ON t (name)` adds a column that Opteryx fills with a vector of `name` on every write, and that `MATCH` and `COSINE_SIMILARITY` search by. Iceberg has no vector type before format version 4, which is not finished. So:
+
+- The column is stored as a **list of 32-bit floats**, which other engines read as an ordinary list. The table property `opteryx.embedding` records the column's field id, its source's, the number of dimensions and the embedder. In Opteryx the column is a `VECTOR(n)`, and `SELECT *` leaves it out.
+- Opteryx holds 16-bit floats, which 32-bit ones store exactly. A vector another engine wrote is rounded to 16 bits when it is read. One with the wrong number of dimensions, a null element, or a value that is not a finite 16-bit float fails the query.
+- Rows that were there before the index, or that another engine wrote without a vector, have none until an `UPDATE` sets their source column.
+- **Another engine that changes the source text leaves the old vector beside it**, unless it changes that too. `OPTIMIZE` keeps vectors as they are.
+- The source column cannot be dropped, and the index's column goes only by `DROP EMBEDDING INDEX`. After that, `VERSION AS OF` an earlier snapshot shows it as the list of floats it is stored as.
+- One index to a table, on Parquet data files only. `CREATE TEXT INDEX` is refused.
 
 ### Tasks, triggers and materialized views
 

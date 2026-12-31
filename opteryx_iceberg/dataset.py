@@ -3,8 +3,8 @@
 Reads (Tier 1), and the write calls of INSERT, DELETE, UPDATE, MERGE, CREATE OR
 REPLACE TABLE ... AS SELECT, TRUNCATE and OPTIMIZE (Tier 2): `open_data_file_writer`,
 `add_files`, `merge_commit`, `truncate_and_add_files`, `truncate` and
-`compaction_commit` (opteryx_iceberg.writes). `append` and
-other write paths raise NotImplementedError.
+`compaction_commit` (opteryx_iceberg.writes), and ALTER TABLE's `alter_columns`
+(opteryx_iceberg.alterations). `append` and other write paths raise NotImplementedError.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import json
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 from urllib.parse import unquote
 from urllib.parse import urlparse
@@ -27,6 +28,7 @@ from opteryx_catalog.exceptions import SnapshotMissingError
 
 from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
+from opteryx_iceberg.embeddings import embedding_of
 from opteryx_iceberg.manifests import ManifestDataFile
 from opteryx_iceberg.manifests import plan_data_files
 from opteryx_iceberg.manifests import read_position_deletes
@@ -37,6 +39,9 @@ from opteryx_iceberg.metadata import ListType
 from opteryx_iceberg.metadata import MapType
 from opteryx_iceberg.metadata import PrimitiveType
 from opteryx_iceberg.metadata import StructType
+
+# The purpose opteryx-core knows an embedding column by.
+VECTOR_INDEX_PURPOSE = "vector_index"
 
 # Iceberg primitive -> Opteryx display type string, the vocabulary
 # opteryx.types.logical_type.try_parse_column_type accepts (see
@@ -272,17 +277,17 @@ class IcebergSnapshot:
     """
 
     __slots__ = (
-        "snapshot_id",
-        "parent_snapshot_id",
-        "sequence_number",
-        "timestamp_ms",
-        "schema_id",
+        "author",
+        "commit_message",
         "manifest_list",
         "operation_type",
-        "author",
-        "user_created",
-        "commit_message",
+        "parent_snapshot_id",
+        "schema_id",
+        "sequence_number",
+        "snapshot_id",
         "summary",
+        "timestamp_ms",
+        "user_created",
     )
 
     def __init__(self, snapshot: Any):
@@ -318,6 +323,9 @@ class IcebergSnapshot:
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
         return f"IcebergSnapshot(snapshot_id={self.snapshot_id})"
 
+
+# The table property that says which column is which in files without field ids.
+_NAME_MAPPING = "schema.name-mapping.default"
 
 # merge_commit's `baseline_snapshot_id` when the engine gives none: None means "no snapshot".
 _UNSTATED = object()
@@ -393,9 +401,15 @@ class IcebergDataset(Dataset):
         Wrapped for the same reason `snapshots` is, and so that a caller
         reading `.schema_id` off a targeted lookup and off the history sees one
         type rather than two.
+
+        The current one is read with the table's columns as they are now, which an ALTER
+        since it was made may have changed: Iceberg makes no snapshot for that. Named by
+        its id, it is a version of the past, with the columns it had.
         """
         if snapshot_id is None:
             snapshot = self._table.metadata.current_snapshot()
+            if snapshot is not None:
+                snapshot = replace(snapshot, schema_id=self._table.metadata.current_schema_id)
         else:
             snapshot = self._table.metadata.snapshot_by_id(snapshot_id)
         return None if snapshot is None else IcebergSnapshot(snapshot)
@@ -455,19 +469,34 @@ class IcebergDataset(Dataset):
             iceberg_schema = self._table.metadata.schema()
         for field in iceberg_schema.fields:
             _check_default(field)
-        columns = [
-            IcebergSchemaColumn(
-                name=field.name,
-                type=_display_type(field.field_type),
-                nullable=not field.required,
-                id=field.field_id,
-                nested=_nested_tree(field.field_id, field.name, field.field_type)
-                if isinstance(field.field_type, NESTED_TYPES)
-                else None,
-            )
-            for field in iceberg_schema.fields
-        ]
+        embedding = embedding_of(self._table.metadata, iceberg_schema)
+        columns = []
+        for field in iceberg_schema.fields:
+            described = {"name": field.name, "nullable": not field.required, "id": field.field_id}
+            if embedding is not None and field.field_id == embedding.field_id:
+                purpose = {"type": VECTOR_INDEX_PURPOSE, "describes": embedding.source_name}
+                described |= {"type": embedding.type_name, "purpose": purpose}
+            else:
+                described["type"] = _display_type(field.field_type)
+                if isinstance(field.field_type, NESTED_TYPES):
+                    described["nested"] = _nested_tree(
+                        field.field_id, field.name, field.field_type
+                    )
+            columns.append(IcebergSchemaColumn(**described))
         return RelationSchema(name=self.identifier, columns=columns)
+
+    @property
+    def field_ids_by_file_name(self) -> dict[str, int]:
+        """Says that a data file's columns are the table's by field id, whatever either calls
+        them; opteryx-core asks for it by this name. It holds {a column's name in a file: its
+        field id}, for files written without ids: the table's name mapping, if it has one."""
+        mapping = json.loads(self._table.metadata.properties.get(_NAME_MAPPING, "[]"))
+        return {
+            name: entry["field-id"]
+            for entry in mapping
+            if "field-id" in entry
+            for name in entry["names"]
+        }
 
     def scan(
         self, row_filter=None, snapshot_id: int | None = None, row_limit: int | None = None
@@ -727,6 +756,40 @@ class IcebergDataset(Dataset):
                 self.delete_vectors_for,
             )
 
+    def alter_columns(
+        self,
+        add: list[dict] | None = None,
+        drop: list[str] | None = None,
+        rename: dict | None = None,
+        retype: dict | None = None,
+        author=None,
+    ) -> None:
+        """ALTER TABLE ... ADD / DROP / RENAME / ALTER COLUMN, in one commit that touches
+        no file (opteryx_iceberg.alterations.alter_columns)."""
+        from opteryx_iceberg.alterations import alter_columns
+
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            self._table = alter_columns(self._table, add, drop, rename, retype)
+
+    @property
+    def table_properties(self) -> dict[str, str]:
+        """The table's properties as the engine knows them: an embedding column's are two of
+        its own, which name the column it describes."""
+        properties = dict(self._table.metadata.properties)
+        embedding = embedding_of(self._table.metadata)
+        if embedding is not None:
+            properties["embedding_column"] = embedding.source_name
+            properties["embedding_identity"] = embedding.identity
+        return properties
+
+    def refuse_columns_changed_since(self, schema_id: str, statement: str) -> None:
+        """Raise if a column `statement` read under `schema_id` is no longer the table's
+        (opteryx_iceberg.writes.refuse_changed_columns)."""
+        from opteryx_iceberg.writes import refuse_changed_columns
+
+        refuse_changed_columns(self._table, int(schema_id), statement)
+
     @property
     def cluster_by_columns(self) -> list[str]:
         """The columns the table's sort order starts with, which OPTIMIZE sorts by: those
@@ -738,12 +801,9 @@ class IcebergDataset(Dataset):
         order = next(
             (o for o in metadata.sort_orders if o.order_id == metadata.default_sort_order_id), None
         )
-        snapshot = metadata.current_snapshot()
-        if order is None or snapshot is None:
+        if order is None:
             return []
-        # Rows are read with the snapshot's columns, which a later ALTER may have added to.
-        read = metadata.schemas.get(snapshot.schema_id, metadata.schema())
-        names = {field.field_id: field.name for field in read.fields}
+        names = {field.field_id: field.name for field in metadata.schema().fields}
         columns = []
         for field in order.fields:
             if field.transform != "identity" or field.source_id not in names:

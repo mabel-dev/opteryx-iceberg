@@ -41,6 +41,7 @@ DROP_NAMESPACE = "DELETE /v1/{prefix}/namespaces/{namespace}"
 CREATE_TABLE = "POST /v1/{prefix}/namespaces/{namespace}/tables"
 UPDATE_TABLE = "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}"
 DROP_TABLE = "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"
+RENAME_TABLE = "POST /v1/{prefix}/tables/rename"
 
 _UNSUPPORTED = "The service does not offer this operation."
 _ADVICE = {

@@ -24,6 +24,7 @@ from opteryx_iceberg.access import CREATE_NAMESPACE
 from opteryx_iceberg.access import CREATE_TABLE
 from opteryx_iceberg.access import DROP_NAMESPACE
 from opteryx_iceberg.access import DROP_TABLE
+from opteryx_iceberg.access import RENAME_TABLE
 from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.egress import harden
 from opteryx_iceberg.errors import CatalogError
@@ -61,6 +62,7 @@ DEFAULT_ENDPOINTS = frozenset(
         CREATE_TABLE,
         UPDATE_TABLE,
         DROP_TABLE,
+        RENAME_TABLE,
     }
 )
 
@@ -276,6 +278,17 @@ class RestCatalog:
         """Forget the table; its files stay."""
         params = {"purgeRequested": "false"}
         self._call(DROP_TABLE, self._table_path(identifier), {404: NoSuchTable}, params=params)
+
+    def rename_table(self, identifier: tuple, new_identifier: tuple) -> None:
+        """404 is a source that is not there, or a namespace to move to that is not."""
+
+        def named(identifier: tuple) -> dict:
+            *namespace, name = identifier
+            return {"namespace": namespace, "name": name}
+
+        body = {"source": named(identifier), "destination": named(new_identifier)}
+        known = {404: NoSuchTable, 409: TableAlreadyExists}
+        self._call(RENAME_TABLE, "tables/rename", known, json=body)
 
     def commit(self, table: Table, requirements: list[dict], updates: list[dict]) -> None:
         """One atomic commit; `requirements` and `updates` are the protocol's JSON."""

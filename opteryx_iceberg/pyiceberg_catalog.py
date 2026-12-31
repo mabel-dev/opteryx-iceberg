@@ -129,6 +129,10 @@ class PyIcebergCatalog:
         with _translated():
             self._catalog.drop_table(identifier)
 
+    def rename_table(self, identifier: tuple, new_identifier: tuple) -> None:
+        with _translated():
+            self._catalog.rename_table(identifier, new_identifier)
+
     def commit(self, table: Table, requirements: list[dict], updates: list[dict]) -> None:
         """One atomic commit; `requirements` and `updates` are the REST protocol's JSON."""
         with _translated():

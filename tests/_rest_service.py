@@ -149,6 +149,12 @@ class Service:
         return 200, {name: items[start:end], **more}
 
     def _route(self, method, parts, query, body):
+        if (method, parts) == ("POST", ["tables", "rename"]):
+            source, target = (
+                (*body[end]["namespace"], body[end]["name"]) for end in ("source", "destination")
+            )
+            self.backing.rename_table(source, target)
+            return 204, None
         namespace = tuple(unquote(parts[1]).split("\x1f")) if len(parts) > 1 else ()
         table = (*namespace, unquote(parts[3])) if len(parts) > 3 else ()
         catalog = self.backing
