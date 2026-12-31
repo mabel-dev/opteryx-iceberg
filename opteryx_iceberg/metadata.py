@@ -346,6 +346,9 @@ class Table:
     catalog: Any
     # The catalog's own handle on the table, for the catalog that made it.
     handle: Any = field(default=None, repr=False)
+    # The snapshot the commit that returned this table made, if it made one. Not always the
+    # current one: another commit can land before the table is read back.
+    committed: Snapshot | None = None
 
     @property
     def name(self) -> str:

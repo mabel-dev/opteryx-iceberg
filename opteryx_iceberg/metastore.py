@@ -11,10 +11,12 @@ routing mechanism needed.
 Duck-type surface: OpteryxConnector calls a wider set of catalog methods than
 the formal `Metastore` ABC (see opteryx-core/opteryx/connectors/
 opteryx_connector.py). `load_dataset`, `get_relation`, `dataset_exists`,
-`list_datasets`, and `load_view` are implemented for real, since they sit on
-the plain-SELECT read path. `create_collection`, `drop_collection`,
+and `list_datasets` are implemented for real, since they sit on the plain-SELECT
+read path; `load_view` finds nothing. `create_collection`, `drop_collection`,
 `create_dataset`, `create_dataset_with_files` and `drop_dataset` are
-implemented; RENAME, views and materialized views raise NotImplementedError.
+implemented; RENAME raises NotImplementedError. Views, tasks,
+triggers and the definitions of materialized views are kept by the workspace's own
+Opteryx catalog entry, and opteryx-core reads and writes them there.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from urllib.parse import urlsplit
 from opteryx_catalog.catalog.metastore import Metastore
 from opteryx_catalog.exceptions import DatasetNotFound
 from opteryx_catalog.exceptions import TagNotFound
+from opteryx_catalog.exceptions import ViewNotFound
 
 from opteryx_iceberg.access import CREATE_NAMESPACE
 from opteryx_iceberg.access import CREATE_TABLE
@@ -261,12 +264,9 @@ class IcebergMetastore(Metastore):
         )
 
     def load_view(self, identifier: str):
-        # No Iceberg view-spec support in Tier 1. Callers (e.g.
-        # OpteryxConnector._try_load_view) catch any Exception broadly and
-        # treat it as "not a view", so raising here is correct, not a stub.
-        raise NotImplementedError(
-            "opteryx-iceberg (Tier 1) does not support Iceberg views."
-        )
+        # Iceberg's own views are not read, and Opteryx's are in the workspace's own
+        # catalog entry. "Not found" is what a check that a name is free needs to hear.
+        raise ViewNotFound(f"View not found: {identifier}")
 
     def property_graph_exists(self, identifier) -> bool:
         # Property graphs are native-catalog objects; an Iceberg catalog holds none.
@@ -336,15 +336,14 @@ class IcebergMetastore(Metastore):
         """Always empty - Tier 1 does not read the Iceberg view spec.
 
         See the section comment above for why this is empty rather than
-        NotImplementedError, unlike `load_view`: that answers "give me THIS
-        view", where being wrong matters; this answers "which views are
-        there", and for a Tier 1 reader the truthful answer is none.
+        NotImplementedError.
         """
         return []
 
     def list_triggers(self, identifier: str) -> Iterable[str]:
         """Always empty - triggers are an opteryx concept with no Iceberg
-        equivalent, so there is nothing an Iceberg catalog could report."""
+        equivalent, so there is nothing an Iceberg catalog could report. A
+        table's triggers are in the workspace's own Opteryx catalog entry."""
         return []
 
     def list_vector_indexes(self, identifier: str) -> list[dict]:
@@ -525,9 +524,7 @@ class IcebergMetastore(Metastore):
         ONE catalog commit, so the table appears with its rows or not at all.
         Iceberg records no author, message or provenance."""
         from opteryx_iceberg.writes import create_with_files
-        from opteryx_iceberg.writes import refuse_materialized_view
 
-        refuse_materialized_view(produced_by)
         self._access.require(CREATE_TABLE, UPDATE_TABLE)
         staged = self._stage_create(identifier, schema, location)
         io = self._table_io(staged)

@@ -17,6 +17,7 @@ from pyiceberg.exceptions import NoSuchTableError
 import opteryx
 from opteryx.connectors import register_workspace
 from opteryx.connectors.opteryx_connector import OpteryxConnector
+from opteryx.exceptions import UnsupportedSyntaxError
 
 from opteryx_iceberg import UnrestrictedIcebergMetastore
 
@@ -261,14 +262,17 @@ def test_ctas_that_loses_the_name_leaves_nothing(lake, monkeypatch):
     assert lake.files(".avro") == set()
 
 
-def test_materialized_view_is_refused_and_leaves_no_table(filled):
-    with pytest.raises(Exception, match="materialized views"):
-        filled.run("CREATE MATERIALIZED VIEW {ws}.ns.mv AS SELECT id FROM {ws}.ns.t")
+def test_a_materialized_view_needs_an_opteryx_catalog_to_be_defined_in(filled):
+    """This workspace has none beside it; `test_definitions_sql.py` covers one that does."""
+    data = filled.files(".parquet")
+    for statement in (
+        "CREATE MATERIALIZED VIEW {ws}.ns.mv AS SELECT id FROM {ws}.ns.t",
+        "CREATE OR REPLACE MATERIALIZED VIEW {ws}.ns.t AS SELECT id, name FROM {ws}.ns.t",
+    ):
+        with pytest.raises(UnsupportedSyntaxError, match="needs an Opteryx catalog"):
+            filled.run(statement)
     with pytest.raises(NoSuchTableError):
         filled.table("ns.mv")
-    data = filled.files(".parquet")
-    with pytest.raises(Exception, match="materialized views"):
-        filled.run("CREATE OR REPLACE MATERIALIZED VIEW {ws}.ns.t AS SELECT id, name FROM {ws}.ns.t")
     assert filled.rows("SELECT COUNT(*) FROM {ws}.ns.t") == [(4,)]
     assert filled.files(".parquet") == data
 

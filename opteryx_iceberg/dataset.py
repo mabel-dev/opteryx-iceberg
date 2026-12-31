@@ -22,6 +22,7 @@ from opteryx_catalog.catalog.dataset import Datafile
 from opteryx_catalog.catalog.dataset import RelationSchema
 from opteryx_catalog.catalog.dataset import SchemaColumn
 from opteryx_catalog.catalog.metastore import Dataset
+from opteryx_catalog.catalog.metastore import TableVersion
 from opteryx_catalog.exceptions import SnapshotMissingError
 
 from opteryx_iceberg.access import UPDATE_TABLE
@@ -343,6 +344,34 @@ class IcebergDataset(Dataset):
     def metadata(self) -> Any:
         return self._table.metadata
 
+    def _version(self, snapshot) -> TableVersion:
+        """`snapshot` as a place among this table's versions. Its id is random, so what
+        orders it is its sequence number, which counts this table's commits and no other's."""
+        return TableVersion(
+            snapshot.snapshot_id, snapshot.sequence_number, self.metadata.json["table-uuid"]
+        )
+
+    @property
+    def current_version(self) -> TableVersion | None:
+        snapshot = self.metadata.current_snapshot()
+        return None if snapshot is None else self._version(snapshot)
+
+    @property
+    def committed_version(self) -> TableVersion | None:
+        """The version this object's last commit made, or None if it has made none."""
+        made = self._table.committed
+        return None if made is None else self._version(made)
+
+    @property
+    def committed_parent(self) -> TableVersion | None:
+        """The version `committed_version` was made from, or None if it was the table's
+        first (or the table no longer keeps that one)."""
+        made = self._table.committed
+        if made is None or made.parent_snapshot_id is None:
+            return None
+        parent = self.metadata.snapshot_by_id(made.parent_snapshot_id)
+        return None if parent is None else self._version(parent)
+
     @property
     def data_filesystem(self) -> Any:
         """What opteryx-core must read this table's data files with: a filesystem
@@ -649,10 +678,8 @@ class IcebergDataset(Dataset):
         wrote become the table's whole contents in one snapshot
         (opteryx_iceberg.writes.replace_files). Takes the engine's `manifest`
         only, as `add_files` does; Iceberg records no author or message."""
-        from opteryx_iceberg.writes import refuse_materialized_view
         from opteryx_iceberg.writes import replace_files
 
-        refuse_materialized_view(produced_by)
         if files is not None or entries is not None or manifest is None:
             raise NotImplementedError(
                 "opteryx-iceberg truncate_and_add_files takes the engine's `manifest` only - "

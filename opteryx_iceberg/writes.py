@@ -960,17 +960,6 @@ class _StagedSnapshot:
                 logger.warning("Could not remove uncommitted Iceberg file %s", path, exc_info=True)
 
 
-def refuse_materialized_view(produced_by: str | None) -> None:
-    """Refuse a commit that would fill a materialized view, BEFORE it is made. The
-    engine registers a view only after its rows are committed, so refusing the
-    registration instead would leave a plain table under the view's name."""
-    if produced_by is not None and produced_by.startswith("view:"):
-        raise NotImplementedError(
-            "opteryx-iceberg does not support materialized views: an Iceberg catalog has no "
-            "triggers to refresh one."
-        )
-
-
 def _object_writer(io):
     from opteryx_iceberg.fileio import _ObjectWriter
 
@@ -1003,12 +992,13 @@ def _publish(table, staged: _StagedSnapshot, data_files: list[str], commit):
             current = None
         if current is None or current.metadata.snapshot_by_id(staged.snapshot_id) is None:
             raise
-        return current
+        return replace(current, committed=staged.snapshot)
     try:
-        return table.catalog.load_table(table.identifier)
+        current = table.catalog.load_table(table.identifier)
     except Exception:  # the commit landed: raising would have its files deleted
         logger.warning("Could not re-read Iceberg table %s after its commit", table.name, exc_info=True)
-        return table
+        current = table
+    return replace(current, committed=staged.snapshot)
 
 
 def _added(table, rows: list[dict]) -> list[_Entry]:

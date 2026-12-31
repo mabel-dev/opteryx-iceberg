@@ -129,7 +129,6 @@ The counter columns come from the snapshot summary, which Iceberg holds as strin
 - Opteryx's own sketch-based pruning stats (`min_k_hashes`/histograms) — standard Iceberg manifests don't carry them; queries fall back to standard bounds-based pruning.
 - Some nested Iceberg types. A struct, a map with string keys, and a list with a struct or map at the bottom read as JSON text; a list of a plain scalar reads as an ARRAY. A list of lists of a scalar, a map whose keys are not strings, and a list of a scalar with no ARRAY element type are refused by `IcebergDataset.schema()` with the cause named, rather than misrepresented. Note this makes a table with *any* such column unreadable, including for a query that touches only its other columns.
 - A column added with a default value for existing rows (`initial-default`, format version 3). The scan would read those rows as NULL, so the table is refused the same way. A snapshot from before the column was added still reads.
-- Iceberg's own triggers/views listings (`list_views`/`list_triggers` return empty, which is the truthful answer for a Tier 1 reader rather than a stub).
 
 ## Writing
 
@@ -174,7 +173,19 @@ With writes allowed, the service or the storage may still refuse (`opteryx_icebe
 - No replace, truncate or `OPTIMIZE` deletes a data file, so earlier snapshots still read. Replaced files accumulate until their snapshots expire: see [Expiring snapshots](#expiring-snapshots).
 - `DROP TABLE` does not request a purge: the table leaves the catalog and its files stay in storage, unless the catalog removes them by its own policy. `DROP SCHEMA` is refused while the namespace holds anything.
 - When a commit's outcome is unknown (a 5xx other than 501, a 408, a timeout, a dropped connection), the table is re-read: if it holds the new snapshot, the statement succeeded. Otherwise the statement fails and **no file is deleted**, because the commit may still have landed.
-- Refused by name: RENAME, ALTER, materialized views, replacing or changing the rows of a table that has an earlier partition spec or equality delete files, replacing or truncating one that has position delete files, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+- Refused by name: RENAME, ALTER, replacing or changing the rows of a table that has an earlier partition spec or equality delete files, replacing or truncating one that has position delete files, partitioned tables, nested columns, encrypted tables, columns with a `write-default`, version 1 tables, and tables setting `write.data.path`, object-storage layout, or a non-Parquet `write.format.default`.
+
+### Tasks, triggers and materialized views
+
+An Iceberg catalog has nowhere to keep these, so their definitions, like views and property graphs, are in the workspace's own Opteryx catalog entry; a materialized view's rows are an ordinary Iceberg table. `CREATE MATERIALIZED VIEW`, `CREATE TASK` and `CREATE TRIGGER` are refused where there is no such entry.
+
+- **Only commits made through Opteryx fire triggers.** A commit by Spark or any other engine fires nothing, because nothing watches the catalog for one. Its rows are in the next run that something else fires. For a table other engines write to, use a scheduled task that does not take a window: a windowed schedule runs only when Opteryx has committed to the table since the last run.
+- `OPTIMIZE` and a statement that changes no row fire nothing.
+- `:parent_version` and `:current_version` are Iceberg snapshot ids. Use them in `VERSION AS OF`, and do not compare them with each other or with a time: the ids are random, where Opteryx's own are milliseconds. Which version is later is decided by sequence number.
+- A first window has no earlier version. `:parent_version` is then 1, as it is over Opteryx's own tables, and `VERSION AS OF :parent_version` fails. Make a commit trigger once the table has a commit; a windowed schedule or signal needs a statement that reads only `:current_version`.
+- A run whose window starts at an expired snapshot fails and names the snapshot. The task's window stays where it was, so later runs fail too until the task no longer needs that snapshot: drop it and create it again.
+- A table dropped and created again under the same name starts a new window, and needs its triggers made again.
+- Another engine can drop a materialized view's table. The view is then still defined, and `DROP MATERIALIZED VIEW` removes it.
 
 ### Expiring snapshots
 
