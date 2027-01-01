@@ -226,6 +226,10 @@ class SortOrder:
 # ── the table ─────────────────────────────────────────────────────────────────
 
 
+# The table property an engine keeps a table's comment in.
+COMMENT = "comment"
+
+
 class Metadata:
     def __init__(self, json: dict):
         self.json = json
@@ -275,6 +279,11 @@ class Metadata:
                 f"Iceberg table metadata: default-spec-id {self.default_spec_id} is not one of its "
                 f"partition specs {sorted(self._specs)}."
             )
+
+    @property
+    def description(self) -> str | None:
+        """What the table is, in words: the property Spark and Trino call its comment."""
+        return self.properties.get(COMMENT) or None
 
     def schema(self) -> Schema:
         return self.schemas[self.current_schema_id]

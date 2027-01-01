@@ -1,4 +1,4 @@
-"""ALTER TABLE on an Iceberg table: its columns, and the order it is sorted by.
+"""ALTER TABLE on an Iceberg table: its columns, the order it is sorted by, and its comment.
 
 A change is one catalog commit to the table's metadata, and no file is touched. Every
 column has an id that it keeps for life and no other column is ever given, and a data
@@ -23,6 +23,7 @@ from opteryx_iceberg.embeddings import PROPERTY
 from opteryx_iceberg.embeddings import embedding_of
 from opteryx_iceberg.embeddings import property_value
 from opteryx_iceberg.errors import CommitConflict
+from opteryx_iceberg.metadata import COMMENT
 from opteryx_iceberg.metadata import NESTED_TYPES
 from opteryx_iceberg.metadata import Metadata
 from opteryx_iceberg.metadata import Table
@@ -198,6 +199,20 @@ def _sort_fields(metadata: Metadata) -> list[dict]:
         if order["order-id"] == metadata.default_sort_order_id:
             return order["fields"]
     return []
+
+
+def describe(table: Table, description: str | None) -> Table:
+    """The table with this comment, or with none (COMMENT ON TABLE)."""
+
+    def change(metadata: Metadata) -> tuple[list[dict], list[dict]]:
+        requirements = [{"type": "assert-table-uuid", "uuid": metadata.json["table-uuid"]}]
+        if metadata.description == (description or None):
+            return requirements, []
+        if not description:
+            return requirements, [{"action": "remove-properties", "removals": [COMMENT]}]
+        return requirements, [{"action": "set-properties", "updates": {COMMENT: description}}]
+
+    return _commit(table, "COMMENT ON TABLE", change, lambda metadata: metadata.description)
 
 
 # ── the new schema ────────────────────────────────────────────────────────────

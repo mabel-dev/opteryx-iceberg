@@ -117,7 +117,7 @@ class _Group:
         self.documents = documents
 
     def where(self, filter):  # noqa: A002 - Firestore's name for it
-        field, value = filter.field_path, filter.value
+        field, value = filter.field_path.strip("`"), filter.value
         return _Group([d for d in self.documents if d.to_dict().get(field) == value])
 
     def stream(self):
@@ -159,6 +159,7 @@ class BoundWorkspace:
         entry = object.__new__(OpteryxCatalog)
         entry.workspace = workspace
         entry.io = None
+        entry.gcs_bucket = None
         entry.firestore_client = _Firestore()
         entry._catalog_ref = entry.firestore_client.collection(workspace)
         entry._catalog_ref.document("$properties").set(

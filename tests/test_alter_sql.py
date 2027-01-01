@@ -598,3 +598,41 @@ def test_a_materialized_view_keeps_its_columns(bound):
     bound.work()
     with pytest.raises(Exception, match="(?i)materialized view"):
         bound.run("ALTER TABLE {ws}.ns.mv ADD COLUMN n BIGINT")
+
+
+# ── COMMENT ON TABLE ──────────────────────────────────────────────────────────
+
+
+def test_a_comment_is_written_over_another_change(table):
+    from opteryx_iceberg.alterations import describe
+
+    stale = dataset(table)._table
+    dataset(table).alter_columns(rename={"name": "label"})
+    describe(stale, "People")
+    metadata = table.table().metadata
+    assert metadata.properties["comment"] == "People"
+    assert [field.name for field in metadata.schema().fields] == ["id", "label"]
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_comment_whose_answer_never_came(table, landed):
+    from opteryx_iceberg.alterations import describe
+
+    table.service.fail("POST", TABLE, 503, after=landed)
+    if landed:
+        describe(dataset(table)._table, "People")
+    else:
+        with pytest.raises(Exception, match="503"):
+            describe(dataset(table)._table, "People")
+    assert table.table().metadata.properties.get("comment") == ("People" if landed else None)
+
+
+def test_the_same_comment_again_commits_nothing(table):
+    from opteryx_iceberg.alterations import describe
+
+    describe(dataset(table)._table, "People")
+    described = table.table().metadata
+    describe(dataset(table)._table, "People")
+    assert table.table().metadata == described
+    describe(dataset(table)._table, None)
+    assert "comment" not in table.table().metadata.properties

@@ -361,3 +361,102 @@ def test_a_version_is_found_by_its_snapshot_with_the_one_before_it(lake):
     assert one.order < two.order and one.sequence == two.sequence
     assert table.version_of(one.snapshot_id) == (one, None)
     assert table.version_of(12345) == (None, None)
+
+
+# ── relationships and descriptions ────────────────────────────────────────────
+
+LINK = (
+    "ALTER TABLE {ws}.ns.out ADD CONSTRAINT to_src FOREIGN KEY (id) "
+    "REFERENCES {ws}.ns.src (id) NOT ENFORCED"
+)
+LINKS = (
+    "SELECT constraint_name, table_name, column_name, referenced_table_name, "
+    "referenced_column_name, status FROM {ws}.information_schema.column_relationships"
+)
+
+
+def test_a_relationship_is_declared_listed_and_dropped(lake):
+    lake.run(LINK)
+    assert lake.rows(LINKS) == [("to_src", "ns.out", "id", "ns.src", "id", "active")]
+    assert lake.rows(LINKS + " WHERE table_name = 'ns.src'") == []
+    ((_, shown),) = lake.rows("SHOW CREATE TABLE {ws}.ns.out")
+    assert "to_src" in shown and f"{lake.workspace}.ns.src" in shown
+
+    with pytest.raises(Exception, match="already exists"):
+        lake.run(LINK)
+    with pytest.raises(Exception, match="to_src"):
+        lake.run("ALTER TABLE {ws}.ns.out DROP COLUMN id")
+    lake.run("ALTER TABLE {ws}.ns.out DROP CONSTRAINT to_src")
+    assert lake.rows(LINKS) == []
+    with pytest.raises(ValueError, match="does not exist"):
+        lake.run("ALTER TABLE {ws}.ns.out DROP CONSTRAINT to_src")
+    lake.run("ALTER TABLE {ws}.ns.out DROP CONSTRAINT IF EXISTS to_src")
+
+
+def test_a_relationship_needs_both_tables_and_columns(lake):
+    for wrong in (
+        LINK.replace("ns.src", "ns.nowhere"),
+        LINK.replace("ns.src (id)", "ns.src (nothing)"),
+        LINK.replace("KEY (id)", "KEY (nothing)"),
+    ):
+        with pytest.raises(Exception, match="no"):
+            lake.run(wrong)
+    assert lake.rows(LINKS) == []
+
+
+def test_a_table_is_created_with_its_relationship(lake):
+    lake.run(
+        "CREATE TABLE {ws}.ns.made (id BIGINT, CONSTRAINT made_src FOREIGN KEY (id) "
+        "REFERENCES {ws}.ns.src (id) NOT ENFORCED)"
+    )
+    assert [row[0] for row in lake.rows(LINKS)] == ["made_src"]
+
+
+def test_relationships_follow_a_rename_and_break_with_a_drop(lake):
+    lake.run(LINK)
+    lake.run("ALTER TABLE {ws}.ns.out RENAME TO {ws}.ns.near")
+    lake.run("ALTER TABLE {ws}.ns.src RENAME TO {ws}.ns.far")
+    assert lake.rows(LINKS) == [("to_src", "ns.near", "id", "ns.far", "id", "active")]
+    lake.run("ALTER TABLE {ws}.ns.far DROP COLUMN id")
+    assert [row[-1] for row in lake.rows(LINKS)] == ["broken"]
+    lake.run("DROP TABLE {ws}.ns.near")
+    assert lake.rows(LINKS) == []
+
+
+def test_a_dropped_table_breaks_the_relationships_to_it(lake):
+    lake.run(LINK)
+    lake.run("DROP TABLE {ws}.ns.src")
+    assert [row[-1] for row in lake.rows(LINKS)] == ["broken"]
+    ((_, shown),) = lake.rows("SHOW CREATE TABLE {ws}.ns.out")
+    assert "to_src" not in shown
+
+
+def comment(lake, name="src"):
+    return lake.catalog.load_table(f"ns.{name}").properties.get("comment")
+
+
+def test_a_description_is_the_tables_own_comment(lake):
+    listing = lake.entry._dataset_doc_ref("ns", "src")
+    listing.set({"name": "src", "external-catalog": True})
+    before = lake.rows("SHOW CREATE TABLE {ws}.ns.src")
+    lake.run("COMMENT ON TABLE {ws}.ns.src IS 'Where it''s from'")
+    assert comment(lake) == "Where it's from"
+    assert listing.get().to_dict()["description"] == "Where it's from"
+    assert lake.rows("SHOW CREATE TABLE {ws}.ns.src") == before
+    assert len(lake.catalog.load_table("ns.src").snapshots()) == 1, "no new version of the data"
+
+    lake.run("CREATE OR REPLACE TABLE {ws}.ns.src AS SELECT * FROM {ws}.ns.src")
+    lake.run("ALTER TABLE {ws}.ns.src RENAME TO {ws}.ns.moved")
+    assert comment(lake, "moved") == "Where it's from"
+    lake.run("COMMENT ON TABLE {ws}.ns.moved IS ''")
+    assert comment(lake, "moved") is None
+
+
+def test_a_comment_another_engine_wrote_is_the_description(lake):
+    metastore = connector_factory(f"{lake.workspace}.ns.src", telemetry=None)._get_catalog(
+        lake.workspace
+    )
+    assert metastore.load_dataset("ns.src").metadata.description is None
+    with lake.catalog.load_table("ns.src").transaction() as change:
+        change.set_properties(comment="From Spark")
+    assert metastore.load_dataset("ns.src").metadata.description == "From Spark"

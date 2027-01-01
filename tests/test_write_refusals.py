@@ -40,6 +40,7 @@ STATEMENTS = {
     "create": "CREATE TABLE {ws}.ns.n (a BIGINT)",
     "ctas": "CREATE TABLE {ws}.ns.c AS SELECT 1 AS a",
     "drop": "DROP TABLE {ws}.ns.t",
+    "comment": "COMMENT ON TABLE {ws}.ns.t IS 'One column'",
     "create_schema": "CREATE SCHEMA {ws}.other",
     "drop_schema": "DROP SCHEMA {ws}.empty",
 }

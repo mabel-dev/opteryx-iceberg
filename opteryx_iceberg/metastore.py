@@ -639,8 +639,22 @@ class IcebergMetastore(Metastore):
             sort_by(self._load_table(identifier), columns)
 
     def list_relationships(self, identifier: str) -> list[dict]:
-        """None: Iceberg has nowhere to declare one (SHOW CREATE TABLE asks)."""
+        """None: Iceberg has nowhere to declare one. A table's are in the workspace's own
+        Opteryx catalog entry, like its triggers."""
         return []
+
+    def update_dataset_description(
+        self, identifier: str | tuple, description: str | None, describer: str | None = None
+    ) -> None:
+        """COMMENT ON TABLE: the table's `comment` property, which other engines read and
+        write too. Iceberg has nowhere to say who wrote it, so `describer` is not kept."""
+        from opteryx_iceberg.alterations import describe
+
+        if not isinstance(identifier, str):
+            identifier = ".".join(identifier)
+        self._access.require(UPDATE_TABLE)
+        with self._access.refusals_explained():
+            describe(self._load_table(identifier), description)
 
     def declare_embedding_column(
         self,
