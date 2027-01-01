@@ -47,6 +47,7 @@ test = [
     "pyarrow",
     "fastavro",
     "numpy",
+    "gqlparser==0.0.6",
 ]
 
 [tool.setuptools.package-dir]
