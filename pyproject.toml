@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opteryx-iceberg"
-version = "0.2.15"
+version = "0.2.16"
 description = "Apache Iceberg catalogs for Opteryx: read and write Iceberg tables with SQL"
 readme = { file = "README.md", content-type = "text/markdown" }
 authors = [

@@ -109,6 +109,7 @@ class RestCatalog:
             from opteryx_iceberg.sigv4 import SigV4Adapter
 
             self._session.mount(self._uri, SigV4Adapter(properties))
+        self._signing = {}  # how an `aws` binding's requests are signed
         if "aws" in properties:
             if not tenant:
                 raise ValueError(
@@ -117,10 +118,14 @@ class RestCatalog:
                 )
             from opteryx_iceberg.sigv4 import PinnedSigV4Adapter
 
+            self._signing = {
+                "rest.sigv4-enabled": "true",
+                "rest.signing-name": signing_service(properties),
+                "rest.signing-region": properties["aws"]["region"],
+            }
             signer = PinnedSigV4Adapter(
                 {
-                    "rest.signing-name": signing_service(properties),
-                    "rest.signing-region": properties["aws"]["region"],
+                    **self._signing,
                     "client.access-key-id": properties["aws"]["access-key-id"],
                     "client.secret-access-key": properties["aws"]["secret-access-key"],
                 }
@@ -144,11 +149,13 @@ class RestCatalog:
             **configured,
             **(served.get("overrides") or {}),
         }
+        # AWS Glue also serves how to sign for it, which is no change if it is done already.
+        known = {**self._signing, **configured}
         changed = sorted(
             key
             for key, value in merged.items()
             if (key in _TRANSPORT_KEYS or key.startswith(_TRANSPORT_PREFIXES))
-            and configured.get(key) != value
+            and known.get(key) != value
         )
         if changed:
             raise ValueError(

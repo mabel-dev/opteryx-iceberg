@@ -432,6 +432,50 @@ def test_a_catalog_cannot_serve_aws_settings(lake, part, uri, given):
         IcebergMetastore("ws", uri=uri, **given)
 
 
+# what Glue's /v1/config really serves, but for the region and the account
+GLUE_DEFAULTS = {
+    "header.Content-Type": "application/x-amz-json-1.1",
+    "rest.sigv4-enabled": "true",
+    "rest.signing-name": "glue",
+    "rest.signing-region": REGION,
+    "rest-table-scan-enabled": "true",
+    "rest-data-commit-enabled": "true",
+    "token-refresh-enabled": "false",
+    "prefix": "1",
+}
+
+
+def test_the_settings_glue_serves_are_accepted(lake):
+    lake.open(GLUE).config = {
+        "defaults": GLUE_DEFAULTS,
+        "overrides": {"prefix": "catalogs/1"},
+    }
+    assert ids(bind(GLUE, aws=aws())) == [1, 2, 3, 4]
+    assert signers(lake) == {A.access_key}
+
+
+@pytest.mark.parametrize("part", ["defaults", "overrides"])
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"rest.sigv4-enabled": "false"},
+        {"rest.signing-name": "s3"},
+        {"rest.signing-region": "us-east-1"},
+        {"rest.endpoint": "https://evil.example"},
+    ],
+)
+def test_a_catalog_cannot_change_how_requests_are_signed(lake, part, changed):
+    lake.open(GLUE).config = {part: changed}
+    with pytest.raises(ValueError, match=f"tried to set.*{next(iter(changed))}"):
+        IcebergMetastore("ws", uri=GLUE, aws=aws())
+
+
+def test_signing_settings_are_refused_from_a_catalog_that_is_not_aws(lake):
+    lake.open(OTHER).config = {"defaults": {"rest.sigv4-enabled": "true"}}
+    with pytest.raises(ValueError, match="tried to set.*rest.sigv4-enabled"):
+        IcebergMetastore("ws", uri=OTHER, token="t")
+
+
 # ── a key the catalog vends ───────────────────────────────────────────────────
 
 
