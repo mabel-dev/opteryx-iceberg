@@ -247,7 +247,7 @@ def _metastore(cls, **properties):
     with patch("opteryx_iceberg.metastore.RestCatalog") as construct:
         metastore = cls(workspace="ws", **properties)
     metastore._catalog = MagicMock()
-    metastore._catalog.load_table.return_value = SimpleNamespace(properties={})
+    metastore._catalog.load_table.return_value = SimpleNamespace(properties={}, vended={})
     return construct, metastore
 
 

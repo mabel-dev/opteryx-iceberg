@@ -9,11 +9,13 @@ manifests (tests/_synthetic_deletes.py): pyiceberg's planner decides which delet
 files apply to which data files, and the planner here must read exactly those.
 """
 
+import io
 import os
 import sys
 
 sys.path.insert(0, os.path.join(sys.path[0], ".."))
 
+import fastavro
 import pyarrow as pa
 import pytest
 from _synthetic_deletes import commit
@@ -21,6 +23,7 @@ from _synthetic_deletes import delete_file
 from _synthetic_deletes import deletion_vector
 from _synthetic_deletes import snapshot_with_deletes
 from _synthetic_deletes import write_position_deletes
+from draken.draken_native import DrakenType
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.conversions import from_bytes
 from pyiceberg.expressions import EqualTo
@@ -32,6 +35,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.table import ManifestGroupPlanner
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import DoubleType
+from pyiceberg.types import FloatType
 from pyiceberg.types import LongType
 from pyiceberg.types import NestedField
 from pyiceberg.types import StringType
@@ -102,7 +106,8 @@ def _summary(data_file):
 def _expected(table, data_file):
     """What the Python path built for a pyiceberg DataFile: pyiceberg's
     `from_bytes`, then `ColumnType.ordinalize` - the oracle for the native
-    decoding (opteryx-core src/cpp/planner/iceberg_bounds.hpp)."""
+    decoding (opteryx-core src/cpp/planner/iceberg_bounds.hpp). A float's max is NaN's
+    key, the largest, unless the file is known to hold no NaN."""
     by_id = {f.field_id: f for f in table.schema().fields}
     lower = data_file.lower_bounds or {}
     upper = data_file.upper_bounds or {}
@@ -116,13 +121,20 @@ def _expected(table, data_file):
             return None
         return column_type.ordinalize(from_bytes(field.field_type, bounds[field_id]))
 
+    def maximum(field_id):
+        key = ordinal(upper, field_id)
+        if key is None or not isinstance(by_id[field_id].field_type, (FloatType, DoubleType)):
+            return key
+        no_nan = (data_file.nan_value_counts or {}).get(field_id) == 0
+        return key if no_nan else DrakenType.FLOAT64.ordinalize(float("nan"))
+
     return (
         data_file.file_path,
         data_file.record_count,
         data_file.file_size_in_bytes,
         ids,
         [ordinal(lower, f) for f in ids],
-        [ordinal(upper, f) for f in ids],
+        [maximum(f) for f in ids],
         [nulls.get(f) for f in ids],
     )
 
@@ -544,3 +556,23 @@ def test_a_format_the_spec_does_not_allow_is_refused_by_name(declared):
 
     with pytest.raises(ValueError, match="PARQUET, AVRO and ORC"):
         _data_file_format("n.t", "f", declared)
+
+
+def test_a_manifest_without_the_nan_counts_field(tmp_path):
+    """The field is optional in the spec: a float's max then allows for NaN."""
+    catalog = SqlCatalog("n", uri=f"sqlite:///{tmp_path}/c.db", warehouse=f"file://{tmp_path}/wh")
+    catalog.create_namespace("n")
+    table = catalog.create_table("n.t", schema=pa.schema([("id", pa.int64()), ("f", pa.float64())]))
+    table.append(pa.table({"id": [1], "f": [4.0]}))
+    (manifest,) = table.current_snapshot().manifests(table.io)
+    with open(manifest.manifest_path.removeprefix("file://"), "rb") as file:
+        reader = fastavro.reader(file)
+        schema, records = reader.writer_schema, list(reader)
+    data_file = next(f for f in schema["fields"] if f["name"] == "data_file")["type"]
+    data_file["fields"] = [f for f in data_file["fields"] if f["name"] != "nan_value_counts"]
+    out = io.BytesIO()
+    fastavro.writer(out, schema, records)
+    types = {1: DrakenType.INT64, 2: DrakenType.FLOAT64}
+    (bounds,) = manifests._data_entries(out.getvalue(), False, types, {})["bounds"]
+    nan, four = (DrakenType.FLOAT64.ordinalize(v) for v in (float("nan"), 4.0))
+    assert bounds == ([1, 2], [1, four], [1, nan], [0, 0])

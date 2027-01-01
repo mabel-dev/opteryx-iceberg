@@ -93,8 +93,10 @@ def _words(text: object) -> str:
 class WriteAccess:
     """One workspace's permission to write its catalog."""
 
-    def __init__(self, workspace: str, access: str = READ, catalog=None):
+    def __init__(self, workspace: str, access: str = READ, catalog=None, reads_only: bool = False):
+        """`reads_only`: Opteryx does not write to this kind of catalog, whatever `access` says."""
         self.workspace = workspace
+        self._reads_only = reads_only
         self.access = check_access(access)
         self._catalog = catalog
 
@@ -102,6 +104,11 @@ class WriteAccess:
         """Refuse before any work is done: when the workspace is read-only, or when
         the service publishes the operations it offers and one of `operations` is
         not among them."""
+        if self._reads_only:
+            raise ReadOnlyConnectorError(
+                f"Workspace `{self.workspace}` is connected to a catalog on AWS. Opteryx reads "
+                "this catalog but does not write to it, so nothing was changed."
+            )
         if self.access != READ_WRITE:
             raise ReadOnlyConnectorError(
                 f"Workspace `{self.workspace}` is connected to its Iceberg catalog read-only, "

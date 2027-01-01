@@ -11,6 +11,7 @@ README for why.
 
 from .dataset import IcebergDataset
 from .fileio import IcebergFileIO
+from .fileio import NoFileCredential
 from .metastore import IcebergMetastore
 from .metastore import UnrestrictedIcebergMetastore
 from .metastore import check_tenant_properties
@@ -19,6 +20,7 @@ __all__ = [
     "IcebergDataset",
     "IcebergFileIO",
     "IcebergMetastore",
+    "NoFileCredential",
     "UnrestrictedIcebergMetastore",
     "check_tenant_properties",
 ]

@@ -292,6 +292,19 @@ class Metadata:
         """The default partition spec, as its JSON; no fields means unpartitioned."""
         return self._specs[self.default_spec_id]
 
+    def identity_partitions(self) -> dict[int, dict[int, int]]:
+        """{spec id: {partition field id: the column it holds unchanged}}, for the specs
+        that have one. Version 1 may leave field ids out; they then count from 1000."""
+        found = {
+            spec_id: {
+                field.get("field-id", 1000 + at): field["source-id"]
+                for at, field in enumerate(spec["fields"])
+                if field["transform"] == "identity"
+            }
+            for spec_id, spec in self._specs.items()
+        }
+        return {spec_id: fields for spec_id, fields in found.items() if fields}
+
     # These two are read by control.opteryx, to describe an external table.
     # opteryx-core asks for `IcebergDataset.cluster_by_columns` instead: an Iceberg
     # order may sort by a transform of a column.
@@ -355,6 +368,9 @@ class Table:
     catalog: Any
     # The catalog's own handle on the table, for the catalog that made it.
     handle: Any = field(default=None, repr=False)
+    # What the catalog served for this table alone. Unlike `properties` it holds nothing a
+    # writer of the table can set, so an S3 key is taken only from here.
+    vended: dict = field(default_factory=dict, repr=False)
     # The snapshot the commit that returned this table made, if it made one. Not always the
     # current one: another commit can land before the table is read back.
     committed: Snapshot | None = None

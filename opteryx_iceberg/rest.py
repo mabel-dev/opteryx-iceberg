@@ -26,6 +26,7 @@ from opteryx_iceberg.access import DROP_NAMESPACE
 from opteryx_iceberg.access import DROP_TABLE
 from opteryx_iceberg.access import RENAME_TABLE
 from opteryx_iceberg.access import UPDATE_TABLE
+from opteryx_iceberg.aws import signing_service
 from opteryx_iceberg.egress import harden
 from opteryx_iceberg.errors import CatalogError
 from opteryx_iceberg.errors import CommitConflict
@@ -74,6 +75,7 @@ _TRANSPORT_KEYS = frozenset(
     {
         "uri",
         "auth",
+        "aws",
         "ssl",
         "token",
         "credential",
@@ -107,6 +109,23 @@ class RestCatalog:
             from opteryx_iceberg.sigv4 import SigV4Adapter
 
             self._session.mount(self._uri, SigV4Adapter(properties))
+        if "aws" in properties:
+            if not tenant:
+                raise ValueError(
+                    "opteryx-iceberg: 'aws' is a workspace binding's setting. An operator's "
+                    "catalog is signed with 'rest.sigv4-enabled'."
+                )
+            from opteryx_iceberg.sigv4 import PinnedSigV4Adapter
+
+            signer = PinnedSigV4Adapter(
+                {
+                    "rest.signing-name": signing_service(properties),
+                    "rest.signing-region": properties["aws"]["region"],
+                    "client.access-key-id": properties["aws"]["access-key-id"],
+                    "client.secret-access-key": properties["aws"]["secret-access-key"],
+                }
+            )
+            self._session.mount(self._uri, signer)
         self._sign_in = _sign_in(self._session, self._uri, properties)
         self._configure()
 
@@ -199,14 +218,12 @@ class RestCatalog:
             for credential in served.get("storage-credentials") or ()
             if location.startswith(credential["prefix"])
         ]
-        vended = max(credentials, key=lambda c: len(c["prefix"]))["config"] if credentials else {}
-        properties = {
-            **self._properties,
-            **metadata.properties,
-            **(served.get("config") or {}),
-            **vended,
-        }
-        return Table(identifier, metadata, properties, self)
+        credential = (
+            max(credentials, key=lambda c: len(c["prefix"]))["config"] if credentials else {}
+        )
+        vended = {**(served.get("config") or {}), **credential}
+        properties = {**self._properties, **metadata.properties, **vended}
+        return Table(identifier, metadata, properties, self, vended=vended)
 
     # ── the catalog ───────────────────────────────────────────────────────────
 

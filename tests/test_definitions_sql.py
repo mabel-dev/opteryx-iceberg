@@ -431,6 +431,57 @@ def test_a_dropped_table_breaks_the_relationships_to_it(lake):
     assert "to_src" not in shown
 
 
+KEY = "ALTER TABLE {ws}.ns.out ADD CONSTRAINT out_uk UNIQUE (id) NOT ENFORCED"
+KEYS = "SELECT constraint_name, table_name, column_name FROM {ws}.information_schema.unique_keys"
+
+
+def cardinality(lake):
+    return lake.rows("SELECT cardinality FROM {ws}.information_schema.column_relationships")
+
+
+@pytest.mark.parametrize(("first", "second"), [(KEY, LINK), (LINK, KEY)])
+def test_a_foreign_key_on_a_unique_column_is_one_to_one(lake, first, second):
+    lake.run(first)
+    lake.run(second)
+    assert lake.rows(KEYS) == [("out_uk", "ns.out", "id")]
+    assert lake.rows(KEYS + " WHERE table_name = 'ns.src'") == []
+    assert cardinality(lake) == [("one_to_one",)]
+    with pytest.raises(Exception, match="out_uk"):
+        lake.run("ALTER TABLE {ws}.ns.out DROP COLUMN id")
+
+    lake.run("ALTER TABLE {ws}.ns.out RENAME COLUMN id TO number")
+    lake.run("ALTER TABLE {ws}.ns.out RENAME TO {ws}.ns.near")
+    lake.run("ALTER TABLE {ws}.ns.src RENAME COLUMN id TO code")
+    assert lake.rows(KEYS) == [("out_uk", "ns.near", "number")]
+    assert lake.rows(LINKS) == [("to_src", "ns.near", "number", "ns.src", "code", "active")]
+    assert cardinality(lake) == [("one_to_one",)]
+
+    lake.run("ALTER TABLE {ws}.ns.near DROP CONSTRAINT out_uk")
+    assert (lake.rows(KEYS), cardinality(lake)) == ([], [("many_to_one",)])
+
+
+def test_a_table_is_recreated_with_its_unique_key(lake):
+    lake.run(KEY)
+    lake.run(LINK)
+    ((_, shown),) = lake.rows("SHOW CREATE TABLE {ws}.ns.out")
+    lake.run("DROP TABLE {ws}.ns.out")
+    assert lake.rows(KEYS) == []
+    lake.run(shown.rstrip(";"))
+    assert lake.rows("SHOW CREATE TABLE {ws}.ns.out")[0][1] == shown
+    assert (lake.rows(KEYS), cardinality(lake)) == (
+        [("out_uk", "ns.out", "id")],
+        [("one_to_one",)],
+    )
+
+
+def test_a_unique_key_is_not_enforced_and_must_say_so(lake):
+    with pytest.raises(Exception, match="NOT ENFORCED"):
+        lake.run(KEY.replace(" NOT ENFORCED", ""))
+    lake.run(KEY)
+    lake.run("INSERT INTO {ws}.ns.out VALUES (1, 'a'), (1, 'b')")
+    assert len(stored(lake, "out")) == 2
+
+
 def comment(lake, name="src"):
     return lake.catalog.load_table(f"ns.{name}").properties.get("comment")
 

@@ -430,8 +430,11 @@ def test_requests_are_signed_as_pyiceberg_signs_them(start):
         )
         signed = []
         # the time is part of a signature; the fixed one is for both
-        with patch("botocore.auth.get_current_datetime") as now:
-            now.return_value = datetime.datetime(2026, 12, 26, 1, 2, 3, tzinfo=datetime.UTC)
+        now = datetime.datetime(2026, 12, 26, 1, 2, 3, tzinfo=datetime.UTC)
+        with (
+            patch("botocore.auth.get_current_datetime", return_value=now),
+            patch("opteryx_iceberg.sigv4._now", return_value=now),
+        ):
             for session in (ours, theirs):
                 prepared = request.prepare()
                 session.get_adapter(service.uri).add_headers(prepared)
@@ -542,6 +545,8 @@ from opteryx_iceberg import UnrestrictedIcebergMetastore
 register_workspace(
     "guard", OpteryxConnector, catalog=UnrestrictedIcebergMetastore, catalog_type="rest",
     uri=sys.argv[1], warehouse="w", access="read_write",
+    **{"rest.sigv4-enabled": "true", "client.region": "us-east-1",
+       "client.access-key-id": "AKIDEXAMPLE", "client.secret-access-key": "secret"},
 )
 session = opteryx.session(user="tests")
 for sql in (

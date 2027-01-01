@@ -41,6 +41,7 @@ from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.access import check_access
 from opteryx_iceberg.access import is_final
+from opteryx_iceberg.aws import signing_service
 from opteryx_iceberg.dataset import IcebergDataset
 from opteryx_iceberg.errors import NamespaceAlreadyExists
 from opteryx_iceberg.errors import NamespaceNotEmpty
@@ -50,6 +51,7 @@ from opteryx_iceberg.errors import TableAlreadyExists
 from opteryx_iceberg.fileio import AnyLocation
 from opteryx_iceberg.fileio import IcebergFileIO
 from opteryx_iceberg.fileio import TenantLocations
+from opteryx_iceberg.fileio import s3_filesystem
 from opteryx_iceberg.metadata import TAG
 from opteryx_iceberg.rest import RestCatalog
 
@@ -58,12 +60,13 @@ from opteryx_iceberg.rest import RestCatalog
 # (control.opteryx's catalog-kinds descriptor and the "Connecting an Iceberg
 # Catalog" guide): a REST catalog's address and warehouse, a stored bearer
 # token or OAuth2 client credential, Polaris' scope and token endpoint, two
-# documented headers, and Google auth to BigLake. Anything else is REFUSED,
+# documented headers, Google auth to BigLake, and the customer's AWS key for Glue or
+# S3 Tables (opteryx_iceberg.aws). Anything else is REFUSED,
 # never dropped: a REST client sends ambient credentials to whatever `uri` says
 # (`auth.type`, `rest.sigv4-enabled`) and reads local files (`ssl`), and pyiceberg
 # imports and calls classes named in its config (`py-*-impl`).
 TENANT_PROPERTIES = frozenset(
-    {"uri", "warehouse", "token", "credential", "scope", "oauth2-server-uri", "auth"}
+    {"uri", "warehouse", "token", "credential", "scope", "oauth2-server-uri", "auth", "aws"}
 )
 # Header names are case-insensitive, so a `header.<Name>` key is compared lowercased.
 TENANT_HEADERS = frozenset({"header.x-iceberg-access-delegation", "header.x-goog-user-project"})
@@ -108,6 +111,8 @@ def check_tenant_properties(catalog_type: str, properties: dict) -> None:
     _require_https("uri", properties["uri"])
     if "oauth2-server-uri" in properties:
         _require_https("oauth2-server-uri", properties["oauth2-server-uri"])
+    if "aws" in properties:
+        signing_service(properties)
     if "auth" in properties:
         auth = properties["auth"]
         if not ({"type"} <= set(auth) <= {"type", "google"}) or auth["type"] != "google":
@@ -240,7 +245,11 @@ class IcebergMetastore(Metastore):
                     "pip install 'opteryx-iceberg[pyiceberg]'"
                 ) from err
             self._catalog = PyIcebergCatalog.load(workspace, catalog_type, properties)
-        self._access = WriteAccess(workspace, access, self._catalog)
+        self._aws = properties.get("aws")
+        self._access = WriteAccess(workspace, access, self._catalog, self._aws is not None)
+        # Who files are read for, in caches every workspace shares. It lasts as long as the
+        # binding, so what an older credential read is not served to a newer one.
+        self._reader = object()
         self.io = IcebergFileIO(properties, self._locations())
         self.expires_on_optimize = expire_snapshots is True and access == READ_WRITE
 
@@ -253,16 +262,20 @@ class IcebergMetastore(Metastore):
         table = self._load_table(identifier)
         # `table.properties` include what the catalog SERVES for that table (a REST
         # load-table `config`, storage credentials). They are what the identity
-        # check needs, and the token gs:// files are read with; which FileIO reads
+        # check needs, and the credential the files are read with; which FileIO reads
         # the files is never theirs to choose.
         return IcebergDataset(identifier, table, self._table_io(table), self._access)
 
     def _table_io(self, table) -> IcebergFileIO:
+        def load():
+            return table.catalog.load_table(table.identifier)
+
+        locations = self._locations()
+        s3 = None
+        if not locations.s3_as_opteryx:
+            s3 = s3_filesystem(self._aws, table.vended, lambda: load().vended)
         return IcebergFileIO(
-            table.properties,
-            self._locations(),
-            self.workspace,
-            lambda: table.catalog.load_table(table.identifier).properties,
+            table.properties, locations, self._reader, lambda: load().properties, s3
         )
 
     def load_view(self, identifier: str):

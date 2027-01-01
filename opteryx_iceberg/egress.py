@@ -110,7 +110,7 @@ class _PinnedHTTPSConnectionPool(HTTPSConnectionPool):
     ConnectionCls = _PinnedHTTPSConnection
 
 
-class _PinnedHTTPSAdapter(HTTPAdapter):
+class PinnedHTTPSAdapter(HTTPAdapter):
     """requests' HTTPAdapter whose https pools open `_PinnedHTTPSConnection`s."""
 
     def init_poolmanager(self, *args, **kwargs) -> None:
@@ -135,6 +135,6 @@ def harden(session: Session) -> Session:
     redirects and no environment proxies. Returns the same session."""
     session.trust_env = False
     session.max_redirects = 0
-    session.mount("https://", _PinnedHTTPSAdapter())
+    session.mount("https://", PinnedHTTPSAdapter())
     session.mount("http://", _RefusePlainHttp())
     return session

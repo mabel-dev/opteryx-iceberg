@@ -37,6 +37,9 @@ schema, with the v2-only fields added as defaults where the file lacks them
 (`content` 0 = DATA, sequence numbers 0 in the list, null in the entry) -
 what the Iceberg spec says those fields are in v1.
 
+An identity partition value is the value of every row of its file, so a data file may
+leave the column out: `partition_values` gives the engine what to read in its place.
+
 Decoded manifests are cached for the life of the process (`_ManifestCache`): a
 manifest is written once and carried from snapshot to snapshot, so planning the
 snapshot after a commit reads its manifest list and the manifests it added.
@@ -52,9 +55,13 @@ import json
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from sys import getsizeof
 from typing import Any
 
+from draken.draken_native import DrakenType
 from opteryx.compiled.planner.native_manifest import iceberg_bounds
 from opteryx.compiled.planner.native_manifest import iceberg_position_deletes
 from rugo.avro import read_avro
@@ -103,12 +110,29 @@ _BLOB_SIZE = "data_file.content_size_in_bytes"
 _LOWER = "data_file.lower_bounds"
 _UPPER = "data_file.upper_bounds"
 _NULLS = "data_file.null_value_counts"
+_NANS = "data_file.nan_value_counts"
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
 _PARTITION_COLUMN = "data_file.partition"
 _ENTRY_DEFAULTS = [
     {"name": "sequence_number", "type": ["null", "long"], "default": None, "field-id": 3},
 ]
+_COUNT = {
+    "type": "record",
+    "name": "k138_v139",
+    "fields": [
+        {"name": "key", "type": "int", "field-id": 138},
+        {"name": "value", "type": "long", "field-id": 139},
+    ],
+}
 _DATA_FILE_DEFAULTS = [
     {"name": "content", "type": "int", "default": 0, "field-id": 134},
+    {
+        "name": "nan_value_counts",
+        "type": ["null", {"type": "array", "items": _COUNT, "logicalType": "map"}],
+        "default": None,
+        "field-id": 137,
+    },
 ]
 # Where a deletion vector is; read from delete manifests only.
 _DELETE_FILE_DEFAULTS = [
@@ -231,14 +255,43 @@ def _manifest_list(data: bytes) -> list[_Manifest]:
     ]
 
 
-def _data_entries(data: bytes, with_partition: bool, ordinal_types: dict) -> dict:
+def _partition_paths(schema: dict, identities: dict[int, int]) -> dict[str, int]:
+    """{the path of a partition value in a manifest entry: its column's field id}, for
+    the partition fields `identities`. A partition field is known by its field id: its
+    name in the manifest is made to fit Avro's rules."""
+    data_file = next(f for f in schema["fields"] if f["name"] == "data_file")["type"]
+    partition = next(f for f in data_file["fields"] if f["name"] == "partition")["type"]
+    names = {f.get("field-id"): f["name"] for f in partition["fields"]}
+    missing = identities.keys() - names.keys()
+    if missing:
+        raise ValueError(
+            f"Iceberg manifest: it has no partition field {min(missing)}, which its "
+            "partition spec has."
+        )
+    return {f"{_PARTITION_COLUMN}.{names[at]}": source for at, source in identities.items()}
+
+
+def _data_entries(
+    data: bytes, with_partition: bool, ordinal_types: dict, identities: dict[int, int]
+) -> dict:
     """A data manifest's entries; `bounds` holds one (field_ids, min_values,
-    max_values, null_counts) per entry, decoded natively."""
+    max_values, null_counts) per entry, decoded natively. The values of the partition
+    fields `identities` ({partition field id: column}) are under (`_PARTITION_COLUMN`, column)."""
     scalars = _ENTRY_COLUMNS + [_PARTITION_COLUMN] if with_partition else _ENTRY_COLUMNS
+    schema = _reader_schema(data)
     cols = {name: [] for name in scalars}
     cols["bounds"] = []
+    if identities:
+        # A read of their own: one read does not give a record both whole and by field.
+        paths = _partition_paths(schema, identities)
+        for source in paths.values():
+            cols[_PARTITION_COLUMN, source] = []
+        with read_avro(data, columns=list(paths), reader_schema=schema, max_threads=1) as reader:
+            for morsel in reader:
+                for path, source in paths.items():
+                    cols[_PARTITION_COLUMN, source].extend(morsel.column(path).to_pylist())
     with read_avro(
-        data, columns=scalars + [_LOWER, _UPPER, _NULLS], reader_schema=_reader_schema(data),
+        data, columns=[*scalars, _LOWER, _UPPER, _NULLS, _NANS], reader_schema=schema,
         max_threads=1,
     ) as reader:
         for morsel in reader:
@@ -250,10 +303,34 @@ def _data_entries(data: bytes, with_partition: bool, ordinal_types: dict) -> dic
                     morsel.column(_LOWER),
                     morsel.column(_UPPER),
                     morsel.column(_NULLS),
+                    morsel.column(_NANS),
                     ordinal_types,
                 )
             )
+    for source in identities.values():
+        if source in ordinal_types:
+            _bound_by_partition(cols, source, ordinal_types[source])
     return cols
+
+
+def _bound_by_partition(cols: dict, column: int, ordinal_type: Any) -> None:
+    """Give `column` bounds in each file that has none: every row holds the file's
+    partition value, so that is its min and its max, or the file is all NULL."""
+    rows = cols["data_file.record_count"]
+    for i, value in enumerate(cols[_PARTITION_COLUMN, column]):
+        field_ids, min_values, max_values, null_counts = cols["bounds"][i]
+        if column in field_ids:
+            continue
+        if value is None:
+            key = None
+        elif ordinal_type == DrakenType.TIMESTAMP64:  # its key is the value, which `ordinalize` does not take
+            key = (value - _EPOCH) // _MICROSECOND
+        else:
+            key = ordinal_type.ordinalize(value)
+        field_ids.append(column)
+        min_values.append(key)
+        max_values.append(key)
+        null_counts.append(rows[i] if value is None else 0)
 
 
 def _delete_entries(data: bytes) -> dict:
@@ -537,14 +614,11 @@ def _data_file_format(identifier: str, file_path: str, file_format: str | None) 
     return name
 
 
-def plan_data_files(
-    io: Any, snapshot: Any, identifier: str, ordinal_types: dict
-) -> list[ManifestDataFile]:
-    """The live data files of `snapshot` (an `opteryx_iceberg.metadata.Snapshot`), read
-    through `io` (the table's IcebergFileIO). `ordinal_types` maps a field id to the
-    DrakenType its column is bound to; bounds of other field ids are None.
-    A data file with deleted rows carries its deletion vector or position deletes;
-    raises NotImplementedError on an equality delete - see the module docstring."""
+def _read_manifests(
+    io: Any, snapshot: Any, ordinal_types: dict, identities: dict[int, dict[int, int]]
+) -> tuple[list[_Manifest], list[dict], bool]:
+    """The manifests of `snapshot` that are in force, the decoded entries of each, and
+    whether those include the partitions."""
 
     def fetch(location: str) -> bytes:
         with io.new_input(location).open() as stream:
@@ -558,16 +632,17 @@ def plan_data_files(
         for m in manifests
         if m.content != _MANIFEST_CONTENT_DELETES or m.sequence_number >= min_sequence_number
     ]
-    # Partitions are read only to match position deletes to data files, so only
+    # Whole partitions are read only to match position deletes to data files, so only
     # when a delete manifest is open.
     with_partition = any(m.content == _MANIFEST_CONTENT_DELETES for m in manifests)
-
-    # What a data manifest's decoding depends on besides its bytes.
-    decoded_as = (with_partition, tuple(sorted(ordinal_types.items())))
+    ordinals = tuple(sorted(ordinal_types.items()))
 
     def load(manifest: _Manifest) -> dict:
         io.check(manifest.path)
         is_delete_manifest = manifest.content == _MANIFEST_CONTENT_DELETES
+        held = identities.get(manifest.spec_id, {})
+        # What a data manifest's decoding depends on besides its bytes.
+        decoded_as = (with_partition, ordinals, tuple(sorted(held.items())))
         key = (manifest.path, None if is_delete_manifest else decoded_as, io.read_as)
         cols = _decoded_manifests.get(key)
         if cols is None:
@@ -575,12 +650,56 @@ def plan_data_files(
             if is_delete_manifest:
                 cols = _delete_entries(data)
             else:
-                cols = _data_entries(data, with_partition, ordinal_types)
+                cols = _data_entries(data, with_partition, ordinal_types, held)
             _decoded_manifests.put(key, cols)
         return cols
 
     with ThreadPoolExecutor() as pool:
-        decoded = list(pool.map(load, manifests))
+        return manifests, list(pool.map(load, manifests)), with_partition
+
+
+def partition_values(
+    io: Any, snapshot: Any, ordinal_types: dict, identities: dict[int, dict[int, int]], column: int
+) -> dict[str, Any]:
+    """{data file: the value its partition gives `column`, a field id}, for the files of
+    `snapshot` whose partition spec has that column unchanged. The other arguments are
+    what `plan_data_files` is given, so the manifests it read are not read again."""
+    io.check(snapshot.manifest_list)
+    key = (snapshot.manifest_list, "partition values", column, io.read_as)
+    cols = _decoded_manifests.get(key)
+    if cols is None:
+        cols = {"file_path": [], "value": []}
+        manifests, decoded, _ = _read_manifests(io, snapshot, ordinal_types, identities)
+        for manifest, entries in zip(manifests, decoded):
+            values = entries.get((_PARTITION_COLUMN, column))
+            if values is None:
+                continue
+            for path, status, value in zip(
+                entries["data_file.file_path"], entries["status"], values
+            ):
+                if status != _STATUS_DELETED:
+                    cols["file_path"].append(path)
+                    cols["value"].append(value)
+        _decoded_manifests.put(key, cols)
+    return dict(zip(cols["file_path"], cols["value"]))
+
+
+def plan_data_files(
+    io: Any,
+    snapshot: Any,
+    identifier: str,
+    ordinal_types: dict,
+    identities: dict[int, dict[int, int]] | None = None,
+) -> list[ManifestDataFile]:
+    """The live data files of `snapshot` (an `opteryx_iceberg.metadata.Snapshot`), read
+    through `io` (the table's IcebergFileIO). `ordinal_types` maps a field id to the
+    DrakenType its column is bound to; bounds of other field ids are None.
+    `identities` is the table's `Metadata.identity_partitions()`.
+    A data file with deleted rows carries its deletion vector or position deletes;
+    raises NotImplementedError on an equality delete - see the module docstring."""
+    manifests, decoded, with_partition = _read_manifests(
+        io, snapshot, ordinal_types, identities or {}
+    )
 
     data_entries: list[_Entry] = []
     deletes = _DeleteIndex()

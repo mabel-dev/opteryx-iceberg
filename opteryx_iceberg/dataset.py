@@ -15,7 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import replace
 from typing import Any
-from urllib.parse import unquote
 from urllib.parse import urlparse
 
 from draken.draken_native import DrakenType
@@ -30,6 +29,7 @@ from opteryx_iceberg.access import UPDATE_TABLE
 from opteryx_iceberg.access import WriteAccess
 from opteryx_iceberg.embeddings import embedding_of
 from opteryx_iceberg.manifests import ManifestDataFile
+from opteryx_iceberg.manifests import partition_values
 from opteryx_iceberg.manifests import plan_data_files
 from opteryx_iceberg.manifests import read_position_deletes
 from opteryx_iceberg.metadata import NESTED_TYPES
@@ -391,9 +391,29 @@ class IcebergDataset(Dataset):
     @property
     def data_filesystem(self) -> Any:
         """What opteryx-core must read this table's data files with: a filesystem
-        holding the storage token the catalog vended, or None for the engine's own.
+        holding the credential the catalog vended or the workspace gave, or None for
+        the engine's own.
         opteryx-core asks for it by this name (`OpteryxTable.filesystem`)."""
         return self._io.data_filesystem
+
+    def check_files(self) -> bool:
+        """Read the start of the current snapshot's manifest list, to show that the
+        customer's credential opens the table's files. False, with nothing read, for a
+        table that has no snapshot or that is read as Opteryx."""
+        snapshot = self.metadata.current_snapshot()
+        if snapshot is None or not snapshot.manifest_list:
+            return False
+        self._io.admit(snapshot.manifest_list)
+        if self._io.data_filesystem is None:
+            return False
+        self._io.read_ranges(snapshot.manifest_list, [(0, 4)])
+        return True
+
+    @property
+    def read_as(self) -> Any:
+        """Whose credential reads this table, for opteryx-core's cache of decoded
+        manifests; None for Opteryx's own."""
+        return self._io.read_as
 
     def snapshots(self) -> Iterable[Any]:
         """The full commit history, as IcebergSnapshot (see that class).
@@ -541,6 +561,36 @@ class IcebergDataset(Dataset):
         )
         if snapshot is None:
             return
+        for data_file in plan_data_files(
+            self._io,
+            snapshot,
+            self.identifier,
+            self._ordinal_types(),
+            metadata.identity_partitions(),
+        ):
+            # Data files are read by opteryx-core's scan, not through `self._io`,
+            # so the location policy is applied to each one here - under the same
+            # identity (`data_filesystem`), a manifest can name any file a metadata
+            # read could.
+            self._io.admit(data_file.file_path)
+            yield {
+                "file_path": _reader_path(data_file.file_path),
+                "file_format": data_file.file_format,
+                "record_count": data_file.record_count,
+                "file_size_in_bytes": data_file.file_size_in_bytes,
+                "field_ids": data_file.field_ids,
+                "min_values": data_file.min_values,
+                "max_values": data_file.max_values,
+                "null_counts": data_file.null_counts,
+                **_deleted_rows(data_file),
+                # No min_k_hashes/histogram_counts - Iceberg manifests
+                # carry no equivalent sketch stats.
+            }
+
+    def _ordinal_types(self) -> dict[int, Any]:
+        """{field id: the DrakenType its column is bound to}, for the columns whose bounds
+        are read."""
+        metadata = self._table.metadata
         iceberg_schema = metadata.schema()
         # A column widened since (int -> long, float -> double) keeps the narrower
         # bounds in files written before the change, which the decoder refuses at
@@ -560,26 +610,26 @@ class IcebergDataset(Dataset):
             column_type = _column_type(field.field_type)
             if column_type is not None:
                 ordinal_types[field.field_id] = column_type.physical
+        return ordinal_types
 
-        for data_file in plan_data_files(self._io, snapshot, self.identifier, ordinal_types):
-            # Data files are read by opteryx-core's scan, not through `self._io`,
-            # so the location policy is applied to each one here - under the same
-            # identity (`data_filesystem`), a manifest can name any file a metadata
-            # read could.
-            self._io.policy.check(data_file.file_path)
-            yield {
-                "file_path": _reader_path(data_file.file_path),
-                "file_format": data_file.file_format,
-                "record_count": data_file.record_count,
-                "file_size_in_bytes": data_file.file_size_in_bytes,
-                "field_ids": data_file.field_ids,
-                "min_values": data_file.min_values,
-                "max_values": data_file.max_values,
-                "null_counts": data_file.null_counts,
-                **_deleted_rows(data_file),
-                # No min_k_hashes/histogram_counts - Iceberg manifests
-                # carry no equivalent sketch stats.
-            }
+    def partition_values(self, field_id: int, snapshot_id: int) -> dict[str, Any]:
+        """{data file, as the engine names it: the value its partition gives the column
+        `field_id`}. Iceberg lets a file partitioned by a column's own values leave the
+        column out, and this is what its rows then hold. A file is missing when its
+        partition spec does not have the column, or has a transform of it.
+        opteryx-core asks for it by this name."""
+        metadata = self._table.metadata
+        identities = metadata.identity_partitions()
+        if not any(field_id in held.values() for held in identities.values()):
+            return {}
+        found = partition_values(
+            self._io,
+            metadata.snapshot_by_id(snapshot_id),
+            self._ordinal_types(),
+            identities,
+            field_id,
+        )
+        return {_reader_path(path): value for path, value in found.items()}
 
     def delete_vectors_for(self, entries: Iterable[Any]) -> dict[str, memoryview]:
         """The deleted row positions of each of `entries` - manifest rows this dataset
@@ -913,21 +963,20 @@ def _reader_path(file_path: str) -> str:
     locations are the form their readers want and are passed through
     untouched.
 
-    The path component is percent-decoded, since that is what a URI's path is:
-    a warehouse directory containing a space is written as "%20" by its writer
-    and must reach the reader as a space. A "file://host/path" authority other
-    than "localhost" is a remote share this reader cannot open, so it is left
-    alone rather than silently reinterpreted as a local path.
+    The path is never percent-decoded: pyiceberg and Hadoop (so Spark) both name
+    the folder of a partition value with its escapes, so a "%3A" is in the file's
+    name. A "file://host/path" authority other than "localhost" is a remote share
+    this reader cannot open, so it is left alone rather than silently
+    reinterpreted as a local path.
 
-    Hadoop (so Spark) spells a local file "file:/path", with one slash, and does
-    not percent-encode it: a "%2F" there is in the file's name.
+    Hadoop spells a local file "file:/path", with one slash.
     """
     if not file_path.startswith("file://"):
         return file_path.removeprefix("file:") if file_path.startswith("file:/") else file_path
     parsed = urlparse(file_path)
     if parsed.netloc not in ("", "localhost"):
         return file_path
-    return unquote(parsed.path)
+    return parsed.path
 
 
 def _column_type(field_type: Any) -> Any:

@@ -25,6 +25,10 @@ gs:// files, metadata and data, are read with that token and never with Opteryx'
 credentials (opteryx-core's `VendedGcsFileSystem`). Writes go through a FileIO
 that has only Opteryx's credentials, so to such a table they are refused.
 
+A TENANT's s3:// files are never opened as Opteryx: they are read with the key their
+catalog vends, or the workspace's own `aws` key (`s3_filesystem`), and with neither
+they are refused. They are not written at all.
+
 Writes (Tier 2: CREATE TABLE / INSERT) go through the same surface:
 local files directly, S3 and GCS through opteryx_catalog's own FileIO
 (opteryx-core's filesystems are read-only) built with opteryx-core's S3
@@ -130,15 +134,58 @@ def _vended_gcs_token(properties: dict) -> tuple[str, float | None]:
         raise ValueError(
             "The Iceberg catalog supplied a storage token for this table and then stopped."
         )
-    expires_at = properties.get(_GCS_TOKEN_EXPIRY)
+    return token, _expiry(properties, _GCS_TOKEN_EXPIRY)
+
+
+def _expiry(properties: dict, name: str) -> float | None:
+    """When a vended credential ends, in seconds since the epoch; None if not said."""
+    expires_at = properties.get(name)
     if expires_at in (None, ""):
-        return token, None
+        return None
     try:
-        return token, int(expires_at) / 1000
+        return int(expires_at) / 1000
     except (TypeError, ValueError):
+        raise ValueError(f"The Iceberg catalog supplied a {name!r} that is not a time.") from None
+
+
+def _vended_s3_key(vended: dict) -> tuple:
+    """(access key id, secret access key, session token or None, when it expires)."""
+    if not vended.get("s3.access-key-id"):
         raise ValueError(
-            f"The Iceberg catalog supplied a {_GCS_TOKEN_EXPIRY!r} that is not a time."
-        ) from None
+            "The Iceberg catalog supplied an S3 credential for this table and then stopped."
+        )
+    return (
+        vended["s3.access-key-id"],
+        vended.get("s3.secret-access-key"),
+        vended.get("s3.session-token"),
+        _expiry(vended, "s3.session-token-expires-at-ms"),
+    )
+
+
+def s3_filesystem(aws: dict | None, vended: dict, renew):
+    """What a tenant's table on S3 is read with: the key its catalog vended for it, else the
+    workspace's own (`aws`), else None. `renew` loads the table again and returns `vended`."""
+    from opteryx.connectors.io_systems.workspace_s3_filesystem import WorkspaceS3FileSystem
+
+    has_key = bool(vended.get("s3.access-key-id"))
+    if not has_key and aws is None:
+        return None
+    if vended.get("s3.endpoint"):
+        raise ValueError(
+            "The Iceberg catalog names an S3 endpoint for this table ('s3.endpoint'). "
+            "Opteryx reads a workspace's S3 files from AWS only."
+        )
+    if not has_key:
+        return WorkspaceS3FileSystem(aws["region"], aws["access-key-id"], aws["secret-access-key"])
+    region = vended.get("client.region") or (aws or {}).get("region")
+    if not region:
+        raise ValueError(
+            "The Iceberg catalog supplied an S3 credential for this table but not its region "
+            "('client.region')."
+        )
+    return WorkspaceS3FileSystem(
+        region, *_vended_s3_key(vended), renew=lambda: _vended_s3_key(renew())
+    )
 
 
 def _check_identity(protocol: str, filesystem, properties: dict) -> None:
@@ -208,8 +255,14 @@ def _reserved_buckets() -> frozenset:
     return frozenset(reserved)
 
 
+class NoFileCredential(PermissionError):
+    """A tenant's file on S3, and neither their catalog nor their workspace gave a key for it."""
+
+
 class AnyLocation:
     """An OPERATOR's catalog may name every location the reader supports."""
+
+    s3_as_opteryx = True
 
     def check(self, location: str) -> None:
         return None
@@ -219,13 +272,15 @@ class TenantLocations:
     """A TENANT's catalog may name gs:// and s3:// objects outside the
     deployment's reserved buckets, and nothing else.
 
-    Every location is opened as Opteryx (see the module docstring). A local path
+    A gs:// location is opened as Opteryx (see the module docstring). A local path
     would be read from the worker's own disk, and a reserved bucket holds data
     that belongs to other workspaces or to Opteryx - both readable by Opteryx's
     identity, neither the tenant's. A stopgap: a customer bucket granted to
     Opteryx's shared identity is still reachable from any tenant's catalog until
-    each workspace reads under an identity of its own.
+    each workspace reads under an identity of its own, as it does on S3.
     """
+
+    s3_as_opteryx = False
 
     def __init__(self):
         self._reserved: frozenset | None = None
@@ -250,10 +305,12 @@ class _ObjectReader:
     """Reads for one set of Iceberg properties, of the locations `policy` admits.
 
     `renew` loads the table again and returns its properties, for a new token when
-    the one in `properties` runs out."""
+    the one in `properties` runs out. `s3` is what s3:// is read with, if not
+    Opteryx's own credentials."""
 
-    def __init__(self, properties: dict, policy, renew=None):
+    def __init__(self, properties: dict, policy, renew=None, s3=None):
         self._properties = properties
+        self.s3 = s3
         self.policy = policy
         self._checked: set = set()
         # what gs:// is read with, if not Opteryx's own credentials
@@ -266,10 +323,22 @@ class _ObjectReader:
                 renew=None if renew is None else lambda: _vended_gcs_token(renew()),
             )
 
-    def _open(self, location: str) -> tuple:
-        """(filesystem, path) for `location`, once the policy admits it."""
+    def admit(self, location: str) -> None:
+        """Refuse a location the policy refuses, and a tenant's s3:// one there is no
+        credential for but Opteryx's."""
         self.policy.check(location)
+        if self.s3 is None and not self.policy.s3_as_opteryx and _resolve(location)[0] == "s3":
+            raise NoFileCredential(
+                f"opteryx-iceberg cannot read {location!r}: this workspace's catalog did not "
+                "supply a credential for its S3 files. This is not supported yet."
+            )
+
+    def _open(self, location: str) -> tuple:
+        """(filesystem, path) for `location`, once it is admitted."""
+        self.admit(location)
         protocol, path = _resolve(location)
+        if protocol == "s3" and self.s3 is not None:
+            return self.s3, path
         if protocol == "gs" and self.vended_gcs is not None:
             return self.vended_gcs, path
         filesystem = _filesystem(protocol)
@@ -406,6 +475,11 @@ class _ObjectWriter:
     def _target(self, location: str) -> tuple[str, str]:
         self.policy.check(location)
         protocol, path = _resolve(location)
+        if protocol == "s3" and not self.policy.s3_as_opteryx:
+            raise WriteRefused(
+                "opteryx-iceberg reads this workspace's S3 files but does not write to them. "
+                "Nothing was changed."
+            )
         if protocol != "file" and protocol not in self._checked:
             # a GCS check reads the properties alone, so it needs no filesystem
             filesystem = _filesystem(protocol) if protocol == "s3" else None
@@ -468,23 +542,27 @@ class IcebergFileIO(FileIO):
     """opteryx_catalog's FileIO surface over the same reads, of the
     locations `policy` admits (`AnyLocation` / `TenantLocations`).
 
-    `workspace` is whose table this is, and `renew` is `_ObjectReader`'s."""
+    `reader` is who the table is read for, and `renew` and `s3` are `_ObjectReader`'s."""
 
-    def __init__(self, properties: dict | None, policy, workspace: str | None = None, renew=None):
+    def __init__(self, properties: dict | None, policy, reader=None, renew=None, s3=None):
         self.properties = dict(properties or {})
         self.policy = policy
-        self._reader = _ObjectReader(self.properties, policy, renew)
+        self._reader = _ObjectReader(self.properties, policy, renew, s3)
         # Who may be answered from a process-wide cache with what this read. A vended
-        # token can open files Opteryx cannot, so what it read is its workspace's
-        # alone; with no workspace to name, this object's alone.
-        self.read_as = None if self.data_filesystem is None else (workspace or object())
+        # credential can open files Opteryx cannot, so what it read is its reader's
+        # alone; with no reader to name, this object's alone.
+        self.read_as = None if self.data_filesystem is None else (reader or object())
         self._writer = _ObjectWriter(self.properties, policy)
 
     @property
     def data_filesystem(self):
         """The opteryx-core filesystem the table's data files must be read with, or
         None for the engine's own."""
-        return self._reader.vended_gcs
+        return self._reader.vended_gcs or self._reader.s3
+
+    def admit(self, location: str) -> None:
+        """Refuse a data file the engine may not be handed to read."""
+        self._reader.admit(location)
 
     def new_input(self, location: str) -> IcebergInputFile:
         return IcebergInputFile(location, self._reader)
