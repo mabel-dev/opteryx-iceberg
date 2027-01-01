@@ -48,6 +48,25 @@ def property_value(field_id: int, source_id: int, dimensions: int, identity: str
     )
 
 
+def list_type(element_id: int) -> dict:
+    """The type of an embedding column, as JSON."""
+    return {
+        "type": "list",
+        "element-id": element_id,
+        "element": "float",
+        "element-required": True,
+    }
+
+
+def embedding_column(schema: Any) -> Any:
+    """The column of an engine schema that is an embedding index, or None."""
+    for column in getattr(schema, "columns", None) or ():
+        purpose = getattr(column, "purpose", None)
+        if purpose and purpose["type"] == "vector_index":
+            return column
+    return None
+
+
 def embedding_of(metadata: Metadata, schema: Any = None) -> Embedding | None:
     """The table's embedding as `schema`, the current one by default, has it. None when the
     table has none, and when another engine has dropped the column or the one it describes,

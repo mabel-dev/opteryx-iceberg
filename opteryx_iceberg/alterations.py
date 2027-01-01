@@ -21,6 +21,7 @@ from typing import Any
 from opteryx_iceberg.access import is_final
 from opteryx_iceberg.embeddings import PROPERTY
 from opteryx_iceberg.embeddings import embedding_of
+from opteryx_iceberg.embeddings import list_type
 from opteryx_iceberg.embeddings import property_value
 from opteryx_iceberg.errors import CommitConflict
 from opteryx_iceberg.metadata import COMMENT
@@ -99,12 +100,7 @@ def declare_embedding(
             "id": field_id,
             "name": name,
             "required": False,
-            "type": {
-                "type": "list",
-                "element-id": field_id + 1,
-                "element": "float",
-                "element-required": True,
-            },
+            "type": list_type(field_id + 1),
         }
         value = property_value(field_id, described["id"], dimensions, identity)
         updates = _schema_updates(metadata, {**current, "fields": [*current["fields"], column]})

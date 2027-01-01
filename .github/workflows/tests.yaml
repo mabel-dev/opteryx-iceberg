@@ -15,6 +15,21 @@ concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  id-token: write   # Workload Identity, to read Artifact Registry
+
+# Where opteryx-core and opteryx-catalog are installed from.
+#   gar   main, gar-* tags and our own pull requests: Artifact Registry, as our
+#         services do. It has the engine for Python 3.14 only, which is what
+#         production runs.
+#   pypi  version-* tags: what a customer will get, on every Python we support.
+#         Pull requests from forks too: they can have no Google token.
+env:
+  CHANNEL: ${{ (startsWith(github.ref, 'refs/tags/version-') || github.event.pull_request.head.repo.fork) && 'pypi' || 'gar' }}
+  WORKLOAD_IDENTITY_PROVIDER: projects/762690895289/locations/global/workloadIdentityPools/github/providers/github
+  REGISTRY_SERVICE_ACCOUNT: gh-wheels@mabeldev.iam.gserviceaccount.com
+
 jobs:
 
   pytest:
@@ -24,7 +39,8 @@ jobs:
       # Don't let one version failing hide the result on the others.
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        # The test CHANNEL makes, again: `env` cannot be read here.
+        python-version: ${{ fromJSON((startsWith(github.ref, 'refs/tags/version-') || github.event.pull_request.head.repo.fork) && '["3.11", "3.12", "3.13", "3.14"]' || '["3.14"]') }}
 
     steps:
     - uses: actions/checkout@v4
@@ -34,7 +50,30 @@ jobs:
         python-version: ${{ matrix.python-version }}
         cache: pip
 
-    - name: deps
+    - name: Authenticate to Google Cloud (the registry is private)
+      # Token only: no credentials file, so no test can reach production data.
+      if: env.CHANNEL == 'gar'
+      id: registry
+      uses: google-github-actions/auth@v3
+      with:
+        workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+        service_account: ${{ env.REGISTRY_SERVICE_ACCOUNT }}
+        token_format: access_token
+        create_credentials_file: false
+        export_environment_variables: false
+
+    - name: deps (Artifact Registry)
+      # uv, not pip: pip ignores [tool.uv.sources] and would look on PyPI.
+      if: env.CHANNEL == 'gar'
+      env:
+        UV_INDEX_OPTERYX_WHEELS_USERNAME: oauth2accesstoken
+        UV_INDEX_OPTERYX_WHEELS_PASSWORD: ${{ steps.registry.outputs.access_token }}
+      run: |
+        python -m pip install -U pip uv
+        python -m uv pip install --system -e ".[test]"
+
+    - name: deps (PyPI)
+      if: env.CHANNEL == 'pypi'
       run: |
         python -m pip install -U pip
         python -m pip install -e ".[test]"
@@ -49,7 +88,7 @@ jobs:
   # fail rather than skip if the stack's environment is missing.
   # tests/test_lakekeeper_queries.py's data and SQL (TPC-H, TPC-DS, ClickBench) are opteryx-core's
   # own (one home, there): only those paths of core main are checked out. The
-  # engine itself is the PyPI opteryx-core `deps` installs.
+  # engine itself is the opteryx-core `deps` installs.
   lakekeeper:
     name: lakekeeper REST catalog
     runs-on: ubuntu-latest
@@ -78,7 +117,30 @@ jobs:
         python-version: "3.14"
         cache: pip
 
-    - name: deps
+    - name: Authenticate to Google Cloud (the registry is private)
+      # Token only: no credentials file, so no test can reach production data.
+      if: env.CHANNEL == 'gar'
+      id: registry
+      uses: google-github-actions/auth@v3
+      with:
+        workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+        service_account: ${{ env.REGISTRY_SERVICE_ACCOUNT }}
+        token_format: access_token
+        create_credentials_file: false
+        export_environment_variables: false
+
+    - name: deps (Artifact Registry)
+      # uv, not pip: pip ignores [tool.uv.sources] and would look on PyPI.
+      if: env.CHANNEL == 'gar'
+      env:
+        UV_INDEX_OPTERYX_WHEELS_USERNAME: oauth2accesstoken
+        UV_INDEX_OPTERYX_WHEELS_PASSWORD: ${{ steps.registry.outputs.access_token }}
+      run: |
+        python -m pip install -U pip uv
+        python -m uv pip install --system -e ".[test]"
+
+    - name: deps (PyPI)
+      if: env.CHANNEL == 'pypi'
       run: |
         python -m pip install -U pip
         python -m pip install -e ".[test]"

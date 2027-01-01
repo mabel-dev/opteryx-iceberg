@@ -43,6 +43,7 @@ from opteryx_iceberg.access import check_access
 from opteryx_iceberg.access import is_final
 from opteryx_iceberg.aws import signing_service
 from opteryx_iceberg.dataset import IcebergDataset
+from opteryx_iceberg.embeddings import embedding_column
 from opteryx_iceberg.errors import NamespaceAlreadyExists
 from opteryx_iceberg.errors import NamespaceNotEmpty
 from opteryx_iceberg.errors import NoSuchNamespace
@@ -458,6 +459,11 @@ class IcebergMetastore(Metastore):
             )
         if schema is None:
             raise ValueError(f"opteryx-iceberg: CREATE TABLE {identifier} needs a schema.")
+        if embedding_column(schema) is not None:
+            raise NotImplementedError(
+                "opteryx-iceberg create_dataset does not take an embedding column - "
+                "declare_embedding_column adds one, with its embedder."
+            )
         with self._creating(identifier):
             self._catalog.create_table(
                 self._to_iceberg_identifier(identifier),
@@ -534,17 +540,26 @@ class IcebergMetastore(Metastore):
         commit_message: str | None = None,
         read_sources=None,
         produced_by: str | None = None,
+        properties: dict | None = None,
     ) -> IcebergDataset:
         """CREATE TABLE ... AS SELECT's commit: the table and its first snapshot in
         ONE catalog commit, so the table appears with its rows or not at all.
-        Iceberg records no author, message or provenance."""
+        Iceberg records no author, message or provenance. `properties` are those of a
+        table with an embedding column: the embedder that made its vectors."""
         from opteryx_iceberg.writes import create_with_files
 
+        properties = dict(properties or {})
+        identity = properties.pop("embedding_identity", None)
+        properties.pop("embedding_column", None)  # the schema says it
+        if properties:
+            raise NotImplementedError(
+                f"opteryx-iceberg creates tables with default properties only (got {properties!r})."
+            )
         self._access.require(CREATE_TABLE, UPDATE_TABLE)
         staged = self._stage_create(identifier, schema, location)
         io = self._table_io(staged)
         with self._access.refusals_explained():
-            table = create_with_files(staged, io, manifest)
+            table = create_with_files(staged, io, manifest, schema, identity)
         return IcebergDataset(identifier, table, io, self._access)
 
     def _stage_create(self, identifier: str, schema, location: str | None):

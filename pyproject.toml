@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opteryx-iceberg"
-version = "0.2.14"
+version = "0.2.15"
 description = "Apache Iceberg catalogs for Opteryx: read and write Iceberg tables with SQL"
 readme = { file = "README.md", content-type = "text/markdown" }
 authors = [
@@ -27,7 +27,7 @@ urls = { "Homepage" = "https://github.com/mabel-dev/opteryx-iceberg" }
 requires-python = ">=3.11"
 dependencies = [
     "opteryx-catalog>=0.4.235",
-    "opteryx-core>=27.1.4125",
+    "opteryx-core>=27.1.4129",
     "requests==2.*",
 ]
 
@@ -49,6 +49,20 @@ test = [
     "numpy",
     "gqlparser==0.0.6",
 ]
+
+# PyPI is for customers. Our own builds and tests take the engine and the catalog from
+# Artifact Registry, where gar-* tags publish. uv reads this; pip ignores it and uses PyPI.
+# Nothing of it is in the published package. Credentials: UV_INDEX_OPTERYX_WHEELS_USERNAME
+# (`oauth2accesstoken`) and UV_INDEX_OPTERYX_WHEELS_PASSWORD (`gcloud auth print-access-token`).
+[[tool.uv.index]]
+name = "opteryx-wheels"
+url = "https://us-east1-python.pkg.dev/mabeldev/opteryx-wheels/simple/"
+explicit = true
+authenticate = "always"
+
+[tool.uv.sources]
+opteryx-core = { index = "opteryx-wheels" }
+opteryx-catalog = { index = "opteryx-wheels" }
 
 [tool.setuptools.package-dir]
 "" = "."

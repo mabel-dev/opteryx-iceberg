@@ -59,7 +59,11 @@ from typing import Any
 from draken.draken_native import DrakenType
 
 from opteryx_iceberg.access import is_final
+from opteryx_iceberg.embeddings import PROPERTY
+from opteryx_iceberg.embeddings import embedding_column
 from opteryx_iceberg.embeddings import embedding_of
+from opteryx_iceberg.embeddings import list_type
+from opteryx_iceberg.embeddings import property_value
 from opteryx_iceberg.errors import CommitConflict
 from opteryx_iceberg.errors import NoSuchTable
 from opteryx_iceberg.errors import TableAlreadyExists
@@ -121,7 +125,9 @@ def _iceberg_type(column_type: Any, name: str) -> str:
 def iceberg_schema(schema: Any) -> dict:
     """The Iceberg schema, as JSON, for an engine RelationSchema (columns with .name,
     .column_type, .nullable). Field ids are 1..N in column order; the catalog
-    may re-assign them, so callers read the created table's schema back."""
+    may re-assign them, so callers read the created table's schema back. An embedding
+    column is the list of floats it is stored as (opteryx_iceberg.embeddings)."""
+    vectors = embedding_column(schema)
     return {
         "type": "struct",
         "schema-id": 0,
@@ -129,8 +135,10 @@ def iceberg_schema(schema: Any) -> dict:
             {
                 "id": index,
                 "name": column.name,
-                "type": _iceberg_type(column.column_type, column.name),
-                "required": not column.nullable,
+                "type": list_type(len(schema.columns) + 1)
+                if column is vectors
+                else _iceberg_type(column.column_type, column.name),
+                "required": column is not vectors and not column.nullable,
             }
             for index, column in enumerate(schema.columns, start=1)
         ],
@@ -1511,15 +1519,35 @@ class StagedLocation(str):
 
 def stage_create(catalog, identifier: tuple, schema: Any) -> Table:
     """The table a create of `identifier` will make. Nothing exists until its
-    commit; the catalog has only said where the table will be."""
+    commit; the catalog has only said where the table will be.
+
+    An embedding column is declared in the metadata returned, so that its files are
+    written as its table's are, but without its embedder: `create_with_files` is told it."""
     table = catalog.create_table(
         identifier,
         iceberg_schema(schema),
         {"format-version": str(NEW_TABLE_VERSION)},
         stage=True,
     )
+    column = embedding_column(schema)
+    if column is not None:
+        table = _declared(table, column, identity="")
     refuse_unwritable(table)
     return table
+
+
+def _declared(table: Table, column: Any, identity: str) -> Table:
+    """The staged `table` with the property that says what `column`, an embedding
+    column of the schema it was staged from, is."""
+    fields = {field.name: field.field_id for field in table.metadata.schema().fields}
+    value = property_value(
+        fields[column.name],
+        fields[column.purpose["describes"]],
+        column.column_type.logical.dimension,
+        identity,
+    )
+    properties = {**table.metadata.properties, PROPERTY: value}
+    return replace(table, metadata=Metadata({**table.metadata.json, "properties": properties}))
 
 
 def _create_updates(metadata: Metadata) -> list[dict]:
@@ -1540,11 +1568,22 @@ def _create_updates(metadata: Metadata) -> list[dict]:
     ]
 
 
-def create_with_files(table: Table, io, manifest: bytes) -> Table:
+def create_with_files(
+    table: Table, io, manifest: bytes, schema: Any = None, identity: str | None = None
+) -> Table:
     """Commit a staged create with the engine's written files as the table's
-    first snapshot, in one catalog commit; returns the created table."""
+    first snapshot, in one catalog commit; returns the created table. `identity` names
+    the embedder of the embedding column of `schema`, if it has one."""
     from opteryx_catalog.exceptions import DatasetAlreadyExists
 
+    column = embedding_column(schema)
+    if (column is None) != (not identity):
+        raise ValueError(
+            f"Iceberg table {table.name}: an embedding column and its embedder are declared "
+            "together, or not at all."
+        )
+    if column is not None:
+        table = _declared(table, column, identity)
     rows = _manifest_rows(table, manifest, "CREATE TABLE AS")
     staged = _StagedSnapshot(table, io)
     updates = _create_updates(table.metadata)

@@ -191,6 +191,7 @@ def move(lake, tmp_path):
     with BoundWorkspace(
         f"move_{uuid.uuid4().hex[:8]}", UnrestrictedIcebergMetastore, catalog_type="rest", **binding
     ) as bound:
+        bound.service = lake.service
         bound.beside("native", tmp_path / "native")
         bound.session = opteryx.session(
             user="mover", access_policies=[{"pattern": "*", "role": "owner"}]
@@ -225,6 +226,80 @@ def test_a_table_moves_to_iceberg_with_its_vectors(move, monkeypatch):
     assert theirs.pop(1) is None and len(ours.pop(1)) == 256
     assert ours == theirs
     assert ours[2] is not None and ours[4] is None
+
+
+@pytest.mark.parametrize("rows", ["some", "none"])
+def test_a_table_created_as_a_copy_keeps_its_index_and_vectors(move, monkeypatch, rows):
+    """CREATE TABLE ... AS SELECT: the index is part of the one commit that makes the table."""
+    made = []
+
+    class Recorded(vector_ops.EmbeddingFill):
+        def __init__(self, *_):
+            made.append(self)
+
+    if rows == "none":
+        move.run("TRUNCATE TABLE native.t")
+    monkeypatch.setattr(vector_ops, "EmbeddingFill", Recorded)
+    protect(move, "native", on=False)
+    move.run("CREATE TABLE {ws}.ns.new AS SELECT * FROM native.t")
+    assert [fill.embedded for fill in made] == [1 if rows == "some" else 0]
+    theirs = dict(move.rows("SELECT id, v FROM native.t"))
+    ours = dict(move.rows("SELECT id, v FROM {ws}.ns.new"))
+    if rows == "some":
+        assert theirs.pop(1) is None and len(ours.pop(1)) == 256
+        assert ours[2] is not None and ours[4] is None
+    assert ours == theirs
+    move.run("INSERT INTO {ws}.ns.new VALUES (9, 'red planet')")
+    found = move.rows("SELECT id FROM {ws}.ns.new WHERE MATCH (name) AGAINST ('red planet')")
+    assert (9,) in [tuple(row) for row in found]
+
+
+def test_a_copied_index_is_declared_as_any_other(table):
+    table.run("CREATE TABLE {ws}.ns.copy AS SELECT * FROM {ws}.ns.t")
+    ours = table.table("copy")
+    column = ours.schema().find_field("name_vec")
+    assert str(column.field_type) == "list<float>" and not column.required
+    assert json.loads(ours.metadata.properties[PROPERTY]) == {
+        "column-id": column.field_id,
+        "source-id": ours.schema().find_field("name").field_id,
+        "dimensions": 256,
+        "identity": IDENTITY,
+    }
+
+
+def test_a_create_that_fails_leaves_no_table(move):
+    """The index is not a second commit: there is never a table with rows and no index."""
+    protect(move, "native", on=False)
+    move.service.fail("POST", "/namespaces/ns/tables/new", 400)
+    with pytest.raises(Exception, match="400"):
+        move.run("CREATE TABLE {ws}.ns.new AS SELECT * FROM native.t")
+    with pytest.raises(Exception, match="(?i)not.*found|cannot be found"):
+        move.run("SELECT * FROM {ws}.ns.new")
+
+
+def test_an_embedding_column_and_its_embedder_go_together(lake):
+    from types import SimpleNamespace
+
+    from opteryx.types.logical_type import parse_column_type
+
+    column = SimpleNamespace(
+        name="v", column_type=parse_column_type("VECTOR(4)"), nullable=True,
+        purpose={"type": "vector_index", "describes": "name"},
+    )
+    text = SimpleNamespace(
+        name="name", column_type=parse_column_type("VARCHAR"), nullable=True, purpose=None
+    )
+    store = UnrestrictedIcebergMetastore(
+        "w", catalog_type="rest", uri=lake.service.uri, warehouse="w", access="read_write"
+    )
+    schema = SimpleNamespace(columns=[text, column])
+    with pytest.raises(NotImplementedError, match="declare_embedding_column"):
+        store.create_dataset("ns.a", schema)
+    with pytest.raises(ValueError, match="together"):
+        store.create_dataset_with_files("ns.a", schema, manifest=b"")
+    with pytest.raises(NotImplementedError, match="default properties"):
+        store.create_dataset_with_files("ns.a", schema, manifest=b"", properties={"x": "y"})
+    assert not store.dataset_exists("ns.a")
 
 
 @pytest.mark.parametrize("protected", [True, None], ids=["on", "never set"])
