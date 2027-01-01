@@ -477,8 +477,6 @@ def open_data_file_writer(
     from opteryx_catalog.catalog.dataset import open_data_file_writer_at
     from opteryx_catalog.iops.fileio import WRITE_PARQUET_OPTIONS
 
-    from opteryx_iceberg.fileio import IcebergFileIO
-
     refuse_unwritable(table)
     field_id_by_name = {field.name: field.field_id for field in table.metadata.schema().fields}
     if table.metadata.format_version >= 3:
@@ -497,7 +495,7 @@ def open_data_file_writer(
             ids_in_file = field_ids | {embedding.name: (embedding.field_id, embedding.element_id)}
             written = options | {"vectors_as_lists": True}
         return open_data_file_writer_at(
-            IcebergFileIO(io.properties, io.policy),
+            io,
             _location(table),
             field_ids,
             sorted_by=sorted_by,
@@ -621,12 +619,10 @@ def _listed_manifests(format_version: int, snapshot, io) -> list[dict]:
     """Every row of the snapshot's manifest list."""
     from rugo.avro import read_avro
 
-    from opteryx_iceberg.fileio import _ObjectReader
-
     rows = []
     schema = _MANIFEST_FILE_SCHEMAS[format_version]
     names = _names(schema)
-    data = _ObjectReader(io.properties, io.policy).read(snapshot.manifest_list)
+    data = io.read(snapshot.manifest_list)
     with read_avro(data, columns=names, reader_schema=schema, max_threads=1) as reader:
         for morsel in reader:
             columns = [morsel.column(name).to_pylist() for name in names]
@@ -679,13 +675,12 @@ def _live_entries(
 def _entries_of(table, manifest: dict, io, position_deletes: bool) -> list[_Entry]:
     from rugo.avro import read_avro
 
-    from opteryx_iceberg.fileio import _ObjectReader
     from opteryx_iceberg.manifests import _CONTENT_POSITION_DELETES
     from opteryx_iceberg.manifests import _reader_schema
 
     fields = _names(_data_file_schema(_ENTRY_SCHEMAS[table.metadata.format_version]))
     columns = ["status", "snapshot_id", "sequence_number", "file_sequence_number", "data_file"]
-    data = _ObjectReader(io.properties, io.policy).read(manifest["manifest_path"])
+    data = io.read(manifest["manifest_path"])
     schema = _reader_schema(data)
     if not any(field["name"] == "file_sequence_number" for field in schema["fields"]):
         # a v1 manifest, in a table since upgraded to v2
@@ -843,7 +838,7 @@ class _StagedSnapshot:
 
     def __init__(self, table, io):
         self._table = table
-        self._writer = _object_writer(io)
+        self._writer = io.writer
         self._location = _location(table)
         self._token = uuid.uuid4()
         self.snapshot_id = new_snapshot_id()
@@ -999,12 +994,6 @@ class _StagedSnapshot:
                 self._writer.delete(path)
             except Exception:  # see above
                 logger.warning("Could not remove uncommitted Iceberg file %s", path, exc_info=True)
-
-
-def _object_writer(io):
-    from opteryx_iceberg.fileio import _ObjectWriter
-
-    return _ObjectWriter(io.properties, io.policy)
 
 
 def _publish(table, staged: _StagedSnapshot, data_files: list[str], commit):

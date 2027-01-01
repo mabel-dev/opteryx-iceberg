@@ -10,7 +10,7 @@ after it, so a manifest that cannot be read, or a commit that did not do what it
 stops the expiry with every file still there. What is left behind when a delete fails is
 an unused file; there is no mistake here that costs a used one.
 
-Files are deleted with Opteryx's own identity, wherever the location policy lets the catalog
+Files are deleted with the credential they are written with, wherever the location policy lets the catalog
 name them (`opteryx_iceberg.fileio.TenantLocations`), exactly as they are read.
 """
 

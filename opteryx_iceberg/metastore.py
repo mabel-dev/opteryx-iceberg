@@ -53,6 +53,7 @@ from opteryx_iceberg.fileio import AnyLocation
 from opteryx_iceberg.fileio import IcebergFileIO
 from opteryx_iceberg.fileio import TenantLocations
 from opteryx_iceberg.fileio import s3_filesystem
+from opteryx_iceberg.google_account import WorkspaceGcs
 from opteryx_iceberg.metadata import TAG
 from opteryx_iceberg.rest import RestCatalog
 
@@ -71,7 +72,7 @@ TENANT_PROPERTIES = frozenset(
 )
 # Header names are case-insensitive, so a `header.<Name>` key is compared lowercased.
 TENANT_HEADERS = frozenset({"header.x-iceberg-access-delegation", "header.x-goog-user-project"})
-# Ambient Google credentials go to this address and nowhere else. A string prefix,
+# Google credentials go to this address and nowhere else. A string prefix,
 # not a parsed hostname, so no URL-parser differential can move the token.
 GOOGLE_AUTH_URI_PREFIX = "https://biglake.googleapis.com/"
 
@@ -88,12 +89,18 @@ def check_tenant_properties(catalog_type: str, properties: dict) -> None:
     Exposed so a binding WRITER can refuse a config before storing it; the
     metastore runs it again on every construction regardless. `access` is refused: it
     is an argument of the metastore, taken from the workspace's `writes` property, and
-    a second copy in the binding could disagree with it.
+    a second copy in the binding could disagree with it. So is `google_service_account`,
+    which Opteryx records for the workspace.
     """
     if "access" in properties:
         raise ValueError(
             "opteryx-iceberg: 'access' is not a catalog property. Writes are allowed or "
             "refused with ALTER WORKSPACE <workspace> SET writes TO ON|OFF."
+        )
+    if "google_service_account" in properties:
+        raise ValueError(
+            "opteryx-iceberg: 'google_service_account' is not a catalog property. Opteryx "
+            "makes each workspace's account and keeps it with the workspace."
         )
     if catalog_type != "rest":
         raise ValueError(
@@ -126,7 +133,7 @@ def check_tenant_properties(catalog_type: str, properties: dict) -> None:
         if not str(properties["uri"]).startswith(GOOGLE_AUTH_URI_PREFIX):
             raise ValueError(
                 f"opteryx-iceberg: Google auth is only sent to {GOOGLE_AUTH_URI_PREFIX} - "
-                "Opteryx's own identity is not presented to any other catalog."
+                "no other catalog is given a Google identity."
             )
 
 
@@ -146,8 +153,8 @@ class IcebergMetastore(Metastore):
     serves_catalog_records: bool = False
 
     # Where a catalog may say its files are. A tenant's may name only
-    # `TenantLocations` (opteryx_iceberg.fileio), because each of those locations
-    # is opened with Opteryx's own identity.
+    # `TenantLocations` (opteryx_iceberg.fileio), and none is opened with Opteryx's own
+    # identity.
     _locations = TenantLocations
 
     def __init__(
@@ -156,10 +163,16 @@ class IcebergMetastore(Metastore):
         catalog_type: str = "rest",
         access: str = READ,
         expire_snapshots: bool = False,
+        google_service_account: str | None = None,
         **properties,
     ):
+        """`google_service_account` is the email of the account Opteryx made for this
+        workspace alone. Whoever resolves the workspace must pass it, None included, from
+        where it was recorded and never from the binding's config."""
         check_tenant_properties(catalog_type, properties)
-        self._open(workspace, catalog_type, access, properties, expire_snapshots)
+        self._open(
+            workspace, catalog_type, access, properties, expire_snapshots, google_service_account
+        )
 
     def _open(
         self,
@@ -168,6 +181,7 @@ class IcebergMetastore(Metastore):
         access: str,
         properties: dict,
         expire_snapshots: bool,
+        google_account: str | None = None,
     ) -> None:
         """
         Args:
@@ -236,7 +250,7 @@ class IcebergMetastore(Metastore):
             # A tenant's address is reached only as a public https host (egress): any
             # catalog is a tenant's but one whose locations are unrestricted.
             tenant = self._locations is not AnyLocation
-            self._catalog = RestCatalog(properties, tenant)
+            self._catalog = RestCatalog(properties, tenant, google_account=google_account)
         else:
             try:
                 from opteryx_iceberg.pyiceberg_catalog import PyIcebergCatalog
@@ -251,7 +265,10 @@ class IcebergMetastore(Metastore):
         # Who files are read for, in caches every workspace shares. It lasts as long as the
         # binding, so what an older credential read is not served to a newer one.
         self._reader = object()
-        self.io = IcebergFileIO(properties, self._locations())
+        self._google = (
+            None if google_account is None else WorkspaceGcs(google_account, access == READ_WRITE)
+        )
+        self.io = IcebergFileIO(properties, self._locations(), google=self._google)
         self.expires_on_optimize = expire_snapshots is True and access == READ_WRITE
 
     def require_writes(self) -> None:
@@ -273,10 +290,12 @@ class IcebergMetastore(Metastore):
 
         locations = self._locations()
         s3 = None
-        if not locations.s3_as_opteryx:
+        if not locations.as_opteryx:
             s3 = s3_filesystem(self._aws, table.vended, lambda: load().vended)
+        # A table is on one store: with an S3 key for it, it is not on Google's.
+        google = self._google if s3 is None else None
         return IcebergFileIO(
-            table.properties, locations, self._reader, lambda: load().properties, s3
+            table.properties, locations, self._reader, lambda: load().properties, s3, google
         )
 
     def load_view(self, identifier: str):

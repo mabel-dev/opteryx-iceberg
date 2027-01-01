@@ -391,7 +391,7 @@ class IcebergDataset(Dataset):
     @property
     def data_filesystem(self) -> Any:
         """What opteryx-core must read this table's data files with: a filesystem
-        holding the credential the catalog vended or the workspace gave, or None for
+        holding the catalog's vended credential or the workspace's own, or None for
         the engine's own.
         opteryx-core asks for it by this name (`OpteryxTable.filesystem`)."""
         return self._io.data_filesystem

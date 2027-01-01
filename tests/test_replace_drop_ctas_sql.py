@@ -141,20 +141,24 @@ def test_replace_with_no_rows(filled):
     ],
 )
 def test_replace_with_another_type_is_refused(filled, select):
-    """The engine compares column names only; committed, the table would not read."""
+    """Committed, the table would not read."""
     before = filled.files(".parquet")
-    with pytest.raises(Exception, match="column 'id' is"):
+    with pytest.raises(Exception, match="column [`']id[`'] is"):
         filled.run("CREATE OR REPLACE TABLE {ws}.ns.t AS " + select)
     assert filled.rows("SELECT COUNT(*) FROM {ws}.ns.t") == [(4,)]
     assert filled.files(".parquet") == before
 
 
-def test_replace_with_another_decimal_scale_is_refused(lake):
+def test_replace_writes_the_declared_decimal_scale(lake):
+    """The engine casts to the table's type, as an INSERT does, and refuses a value that
+    does not fit it."""
     lake.run("CREATE TABLE {ws}.ns.d AS SELECT CAST(1.5 AS DECIMAL(9,2)) AS d")
     lake.run("INSERT INTO {ws}.ns.d SELECT CAST(2.5 AS DECIMAL(12,4)) AS d")
-    with pytest.raises(Exception, match="column 'd' is"):
-        lake.run("CREATE OR REPLACE TABLE {ws}.ns.d AS SELECT CAST(1.5 AS DECIMAL(12,4)) AS d")
+    with pytest.raises(Exception):
+        lake.run("CREATE OR REPLACE TABLE {ws}.ns.d AS SELECT CAST(1.2345 AS DECIMAL(12,4)) AS d")
     assert [str(value) for (value,) in lake.rows("SELECT d FROM {ws}.ns.d ORDER BY d")] == ["1.50", "2.50"]
+    lake.run("CREATE OR REPLACE TABLE {ws}.ns.d AS SELECT CAST(3.5 AS DECIMAL(12,4)) AS d")
+    assert [str(value) for (value,) in lake.rows("SELECT d FROM {ws}.ns.d")] == ["3.50"]
 
 
 def test_replace_matches_columns_by_name(filled):

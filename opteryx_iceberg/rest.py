@@ -35,6 +35,8 @@ from opteryx_iceberg.errors import NamespaceNotEmpty
 from opteryx_iceberg.errors import NoSuchNamespace
 from opteryx_iceberg.errors import NoSuchTable
 from opteryx_iceberg.errors import TableAlreadyExists
+from opteryx_iceberg.google_account import CLOUD_PLATFORM
+from opteryx_iceberg.google_account import credentials_as
 from opteryx_iceberg.metadata import Metadata
 from opteryx_iceberg.metadata import Table
 
@@ -95,9 +97,11 @@ class RestCatalog:
     # the format versions a table may have for this package to commit to it here
     written_format_versions = (2, 3)
 
-    def __init__(self, properties: dict, tenant: bool):
+    def __init__(self, properties: dict, tenant: bool, google_account: str | None = None):
         """A `tenant`'s catalog is reached only at public https addresses, with no
-        redirects (opteryx_iceberg.egress); an operator's may be private."""
+        redirects (opteryx_iceberg.egress); an operator's may be private. Google sign-in
+        is as `google_account`, the workspace's own, which a tenant's must have; an
+        operator's is as this process."""
         self._uri = properties["uri"].rstrip("/")
         self._properties = properties
         self._session = requests.Session()
@@ -131,7 +135,13 @@ class RestCatalog:
                 }
             )
             self._session.mount(self._uri, signer)
-        self._sign_in = _sign_in(self._session, self._uri, properties)
+        if tenant and google_account is None and "auth" in properties:
+            raise PermissionError(
+                "opteryx-iceberg cannot sign in to this catalog: the workspace has no Google "
+                "service account of its own, and Opteryx does not present its own identity "
+                "for a workspace."
+            )
+        self._sign_in = _sign_in(self._session, self._uri, properties, google_account)
         self._configure()
 
     def _configure(self) -> None:
@@ -471,13 +481,17 @@ class _ClientCredential:
 
 
 class _Google:
-    """Google's application default credentials."""
+    """A workspace's own service account, or with none Google's application default
+    credentials."""
 
-    def __init__(self, scopes: list[str] | None = None):
+    def __init__(self, account: str | None, scopes: list[str] | None = None):
         import google.auth
         from google.auth.transport.requests import Request
 
-        self._credentials, _ = google.auth.default(scopes=scopes)
+        if account is None:
+            self._credentials, _ = google.auth.default(scopes=scopes)
+        else:
+            self._credentials = credentials_as(account, scopes or [CLOUD_PLATFORM])
         self._request = functools.partial(Request(), timeout=TIMEOUT)
         self._lock = threading.Lock()
 
@@ -491,14 +505,14 @@ class _Google:
         return False
 
 
-def _sign_in(session, uri: str, properties: dict):
+def _sign_in(session, uri: str, properties: dict, google_account: str | None):
     if auth := properties.get("auth"):
         if auth.get("type") != "google" or "impl" in auth:
             raise NotImplementedError(
                 f"opteryx-iceberg does not support auth type {auth.get('type')!r} - only 'google', "
                 "or the 'token' or 'credential' property."
             )
-        return _Google(**auth.get("google", {}))
+        return _Google(google_account, **auth.get("google", {}))
     if properties.get("credential") is not None:
         return _ClientCredential(session, uri, properties)
     return _StaticToken(properties.get("token"))

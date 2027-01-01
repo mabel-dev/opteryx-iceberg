@@ -179,7 +179,7 @@ def test_polaris_binding_with_a_stored_credential_reaches_the_client_unchanged()
     assert _captured(**binding) == expected
 
 
-def test_biglake_binding_with_ambient_google_auth_reaches_the_client_unchanged():
+def test_biglake_binding_with_google_auth_reaches_the_client_unchanged():
     # docs: Example: Google BigLake.
     properties = _captured(
         catalog_type="rest",

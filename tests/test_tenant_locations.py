@@ -28,6 +28,7 @@ from opteryx_iceberg.fileio import RESERVED_BUCKETS_ENV
 from opteryx_iceberg.fileio import AnyLocation
 from opteryx_iceberg.fileio import IcebergFileIO
 from opteryx_iceberg.fileio import TenantLocations
+from opteryx_iceberg.google_account import WorkspaceGcs
 from opteryx_iceberg.manifests import ManifestDataFile
 from opteryx_iceberg.metadata import Metadata
 from opteryx_iceberg.metadata import Table
@@ -221,7 +222,10 @@ def test_a_tenant_manifest_cannot_hand_the_engine_a_file_that_is_not_the_tenants
 
 
 def test_a_tenant_manifest_naming_the_tenants_own_bucket_is_served(reserved):
-    dataset, planned = _dataset(IcebergFileIO({}, TenantLocations()), "gs://customer-lake/t/data/0.parquet")
+    dataset, planned = _dataset(
+        IcebergFileIO({}, TenantLocations(), google=WorkspaceGcs("ws@p", writes=False)),
+        "gs://customer-lake/t/data/0.parquet",
+    )
     with planned:
         (entry,) = dataset._manifest_entries(None)
     assert entry["file_path"] == "gs://customer-lake/t/data/0.parquet"
@@ -256,7 +260,7 @@ def test_a_tenant_metastore_reads_and_writes_through_tenant_locations():
     assert construct.call_args.args == (BIGLAKE, True)  # hardened: opteryx_iceberg.egress
     assert type(metastore.load_dataset("ns.t")._io.policy) is TenantLocations
     assert type(metastore.io._reader.policy) is TenantLocations
-    assert type(metastore.io._writer.policy) is TenantLocations
+    assert type(metastore.io.writer.policy) is TenantLocations
 
 
 def test_a_stricter_metastore_is_still_a_tenants():
